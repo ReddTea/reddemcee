@@ -9,6 +9,6 @@ from .backend import PTBackend
 from .evidence import get_mbar
 
 __name__ = 'reddemcee'
-__version__ = '1.1'
+__version__ = '1.1.2'
 __url__ = "https://reddemcee.readthedocs.io"
 __all__ = ['PTSampler', 'PTState', 'PTBackend', 'get_mbar']
