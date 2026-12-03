@@ -33,14 +33,20 @@ class LadderAdaptation(object):
     def _get_recent_log_like(self):
         if self._log_like_window is not None:
             logls = np.array(self._log_like_window)
-            return logls.reshape(self.ntemps, -1)[:, -1000:]
-        nrecent = (1000 + self.nwalkers - 1) // self.nwalkers
-        discard = max(0, self.backend[0].iteration - nrecent)
-        return self.get_log_like(flat=True, discard=discard)[:, -1000:]
+            logls = logls.reshape(self.ntemps, -1)[:, -1000:]
+        else:
+            nrecent = (1000 + self.nwalkers - 1) // self.nwalkers
+            discard = max(0, self.backend[0].iteration - nrecent)
+            logls = self.get_log_like(flat=True, discard=discard)[:, -1000:]
+        if not np.all(np.isfinite(logls)):
+            raise ValueError("Likelihood-based ladder adaptation requires finite log likelihoods; use SAR or NONE when the likelihood has zero-support regions")
+        return logls
 
     def calc_dss(self):
         kappa = self.calc_decay() / self.config_adaptation_rate
         adjust = self.adjustment_fn()
+        if not np.all(np.isfinite(adjust)):
+            raise ValueError("Temperature ladder adaptation returned a non-finite adjustment")
         adjust[np.abs(adjust) < 1e-8] = 0   # Failsafe for very small values
         return kappa * adjust
     
@@ -153,12 +159,12 @@ class LadderAdaptation(object):
 
     def calc_adjust_7(self):
         # beta density
+        logls = self._get_recent_log_like()
         betas = np.asarray(self.betas)
         betamean = (betas[:-1] + betas[1:]) / 2
         nub = -1/np.diff(np.log(betas))
 
 
-        logls = self._get_recent_log_like()
         Esig = np.std(logls, axis=1)
         #Esigmean = (Esig[:-1] - Esig[1:]) / (np.log(Esig[:-1]) - np.log(Esig[1:]))
         Esigmean = (Esig[:-1] + Esig[1:]) / 2
@@ -562,8 +568,11 @@ class PTSampler(LadderAdaptation):
                 except Exception as e:
                     raise ValueError(f"Error in log_prob_fn: {e}") from e
 
-        if np.any(np.isnan(log_prob)):
+        max_log_prob = np.max(log_prob, initial=-np.inf)
+        if np.isnan(max_log_prob):
             raise ValueError("Probability function returned NaN")
+        if max_log_prob == np.inf:
+            raise ValueError("Probability function returned positive infinity")
 
         return log_prob, log_like, blobs
 
@@ -944,6 +953,8 @@ class PTSampler(LadderAdaptation):
                 raise ValueError("incompatible input dimensions")
             if np.any(np.isnan(state.log_prob)):
                 raise ValueError("The initial log_prob was NaN")        
+            if beta > 0 and not np.all(np.isfinite(state.log_prob)):
+                raise ValueError("Initial walkers at positive temperature must have finite log probability")
 
     def _create_model(self, map_fn):
         """Create a model for log probability calculations."""

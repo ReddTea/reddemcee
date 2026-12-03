@@ -22,6 +22,8 @@ class PTMove(object):
         self.freeze = False
         
     def adapt(self, state, dSs, copy=True):
+        if not np.all(np.isfinite(dSs)):
+            raise ValueError("Temperature adaptation produced non-finite adjustments")
         # Rebuilding inverse gaps can shift a frozen ladder by one ULP.
         if not np.any(dSs):
             return state
@@ -37,7 +39,8 @@ class PTMove(object):
 
         state.betas = betas
         for t in range(ntemps-1, 0, -1):
-            state[t].log_prob += state[t].log_like * dbetas[t]
+            if dbetas[t] != 0:
+                state[t].log_prob += state[t].log_like * dbetas[t]
 
         return state
 

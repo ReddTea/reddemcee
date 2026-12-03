@@ -9,6 +9,7 @@ import pytest
 
 from reddemcee import PTSampler
 from reddemcee.state import PTState, State
+from reddemcee.utils import get_ss, get_ti
 
 
 @contextmanager
@@ -71,6 +72,93 @@ def test_vectorized_likelihood_skips_prior_rejections_and_receives_a_batch():
     calls.clear()
     sampler.compute_log_prob(np.full((16, 3), 10.), 0)
     assert calls == []
+
+
+@pytest.mark.parametrize("vectorize", [False, True])
+@pytest.mark.parametrize("outside_prior", [False, True])
+@pytest.mark.parametrize("beta", [0., .2])
+def test_zero_temperature_preserves_prior_and_negative_infinite_likelihood(vectorize, outside_prior, beta):
+    def likelihood(q):
+        return np.where(np.asarray(q)[..., 0] > 0, -np.inf, -1.)
+
+    sampler = PTSampler(16, 3, likelihood, log_prior, betas=[1., .2, 0.],
+                        adapt_mode="NONE", vectorize=vectorize)
+    coords = np.zeros((16, 3))
+    coords[0, 0] = 1.
+    if outside_prior:
+        coords[1, 0] = 5.
+    with np.errstate(invalid="raise"):
+        lp, ll, _ = sampler.compute_log_prob(coords, beta)
+    assert ll[0] == -np.inf
+    assert lp[0] == (-3 * np.log(8) if beta == 0 else -np.inf)
+    if outside_prior:
+        assert lp[1] == ll[1] == -np.inf
+
+
+@pytest.mark.parametrize("vectorize", [False, True])
+def test_zero_temperature_still_rejects_nan_likelihood(vectorize):
+    sampler = PTSampler(16, 3, lambda q: np.nan, log_prior,
+                        betas=[1., .2, 0.], vectorize=vectorize)
+    with pytest.raises(ValueError, match="returned NaN"):
+        sampler.compute_log_prob(np.zeros((16, 3)), 0.)
+
+
+def test_initial_positive_temperature_walkers_must_have_finite_probability():
+    sampler = PTSampler(16, 3, lambda q: -np.inf if q[0] > 0 else 0.,
+                        log_prior, betas=[1., .2, 0.])
+    coords = np.random.RandomState(42).normal(size=(3, 16, 3))
+    with pytest.raises(ValueError, match="positive temperature must have finite"):
+        sampler.run_mcmc(coords, 1, 1)
+
+
+@pytest.mark.parametrize("estimator", [get_ti, get_ss])
+def test_evidence_rejects_zero_likelihood_draws(estimator):
+    betas = np.broadcast_to(np.array([1., .2, 0.])[:, None], (3, 8))
+    log_likelihood = np.zeros((3, 8, 16))
+    log_likelihood[-1, 0, 0] = -np.inf
+    with pytest.raises(ValueError, match="finite.*log likelihoods"):
+        estimator(betas, log_likelihood)
+
+
+@pytest.mark.parametrize("vectorize", [False, True])
+def test_hard_likelihood_support_samples_prior_at_zero_temperature(vectorize):
+    def prior(q):
+        return np.where(np.abs(np.asarray(q)[..., 0]) < 2, -np.log(4.), -np.inf)
+
+    def likelihood(q):
+        x = np.asarray(q)[..., 0]
+        return np.where(x < 0, -x*x, -np.inf)
+
+    sampler = PTSampler(12, 1, likelihood, prior, betas=[1., .5, 0.],
+                        vectorize=vectorize, adapt_mode="SAR")
+    initial = np.tile(np.linspace(-.9, -.1, 12)[None, :, None], (3, 1, 1))
+    np.random.seed(43)
+    with np.errstate(invalid="raise", divide="raise"):
+        sampler.run_mcmc(initial, nsweeps=80, nsteps=1)
+    likelihoods = sampler.get_log_like()
+    assert np.any(np.isneginf(likelihoods[-1]))
+    assert np.all(np.isfinite(likelihoods[:-1]))
+    assert np.all(np.isfinite(sampler.get_log_prob()))
+    with pytest.raises(ValueError, match="finite"):
+        sampler.get_evidence_ss()
+
+
+@pytest.mark.parametrize("vectorize", [False, True])
+def test_positive_infinite_likelihood_is_rejected(vectorize):
+    sampler = PTSampler(16, 3, lambda q: np.inf, log_prior,
+                        betas=[1., .2, 0.], vectorize=vectorize)
+    with pytest.raises(ValueError, match="positive infinity"):
+        sampler.compute_log_prob(np.zeros((16, 3)), 1.)
+
+
+@pytest.mark.parametrize("mode", ["SGG", "GAO", "ETL", "5", "6", "7", "9"])
+def test_likelihood_based_adaptation_rejects_nonfinite_samples(mode):
+    sampler = PTSampler(4, 1, lambda q: 0., lambda q: 0.,
+                        betas=[1., .5, 0.], adapt_mode=mode)
+    sampler._log_like_window = [[np.zeros(4)], [np.zeros(4)], [np.full(4, -np.inf)]]
+    with np.errstate(invalid="raise", divide="raise"):
+        with pytest.raises(ValueError, match="Likelihood-based ladder adaptation requires finite"):
+            sampler.calc_dss()
 
 
 def test_vectorized_constant_functions_and_shape_validation():

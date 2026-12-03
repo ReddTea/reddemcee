@@ -327,6 +327,8 @@ def _ss_bridge(B, L, fixed_ladder):
 
 def get_ti(B, L, pchip=True, ba=None, bb=None, fixed_ladder=True,
            mode='obm', batch_size=None, spe_kernel='bartlett'):
+    if not np.all(np.isfinite(B)) or not np.all(np.isfinite(L)):
+        raise ValueError("Evidence estimation requires finite betas and log likelihoods; zero likelihood in the prior can make the beta=0 endpoint discontinuous")
     B, L = order_by_betas(B, L)
     L = L.mean(axis=2)  # shape=(ntemps,nsweeps)
 
@@ -413,6 +415,8 @@ def get_ti(B, L, pchip=True, ba=None, bb=None, fixed_ladder=True,
 
 def get_ss(B, L, bridge=True, ba=None, bb=None, fixed_ladder=True,
            mode='obm', batch_size=None, spe_kernel='bartlett'):
+    if not np.all(np.isfinite(B)) or not np.all(np.isfinite(L)):
+        raise ValueError("Evidence estimation requires finite betas and log likelihoods; zero likelihood in the prior can make the beta=0 endpoint discontinuous")
     B, L = order_by_betas(B, L)
     ntemps, nsweeps = B.shape
     ba, bb = ba, bb

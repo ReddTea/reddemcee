@@ -233,6 +233,43 @@ def test_zero_ladder_adjustment_preserves_betas_and_log_prob_exactly():
         assert_state_equal(actual, expected)
 
 
+def test_zero_temperature_negative_infinite_likelihood_survives_adaptation_and_cannot_swap():
+    cold = State(np.zeros((2, 1)), log_prob=np.zeros(2), log_like=np.zeros(2), beta=1.)
+    middle = State(np.zeros((2, 1)), log_prob=np.zeros(2), log_like=np.zeros(2), beta=.2)
+    hot = State(np.ones((2, 1)), log_prob=np.zeros(2), log_like=np.full(2, -np.inf), beta=0.)
+    state = PTState([cold, middle, hot], copy=True)
+    move = PTMove()
+    with np.errstate(invalid="raise"):
+        move.adapt(state, np.array([.1]))
+        state, accepted, _ = move.swap(state)
+    np.testing.assert_array_equal(state[-1].log_prob, 0.)
+    np.testing.assert_array_equal(state[-1].log_like, -np.inf)
+    assert accepted[-1] == 0.
+
+
+def test_zero_likelihood_swap_rejected_while_finite_pair_swaps(monkeypatch):
+    cold = State(np.array([[1.], [2.]]), log_prob=np.array([-1., -1.]),
+                 log_like=np.array([-1., -1.]), beta=1.)
+    hot = State(np.array([[3.], [4.]]), log_prob=np.zeros(2),
+                log_like=np.array([-np.inf, -1.]), beta=0.)
+    monkeypatch.setattr(np.random, "uniform", lambda size: np.full(size, .5))
+    with np.errstate(invalid="raise"):
+        state, accepted, _ = PTMove().swap(PTState([cold, hot], copy=True))
+    np.testing.assert_array_equal(accepted, [.5])
+    np.testing.assert_array_equal(state[0].coords[:, 0], [1., 4.])
+    np.testing.assert_array_equal(state[1].coords[:, 0], [3., 2.])
+    np.testing.assert_array_equal(state[0].log_prob, [-1., -1.])
+    np.testing.assert_array_equal(state[1].log_prob, [0., 0.])
+    assert state[1].log_like[0] == -np.inf
+
+
+def test_nonfinite_ladder_adjustments_fail_before_changing_betas():
+    state = PTState([state_at(np.ones((8, 2)), beta) for beta in [1., .2, 0.]])
+    with pytest.raises(ValueError, match="non-finite adjustments"):
+        PTMove().adapt(state, np.array([np.nan]))
+    np.testing.assert_array_equal(state.betas, [1., .2, 0.])
+
+
 @pytest.mark.parametrize("nsplits", [0, 1, 2.5])
 def test_redblue_rejects_invalid_split_counts(nsplits):
     with pytest.raises(ValueError, match="nsplits"):

@@ -66,7 +66,7 @@ class PTWrapper(object):
             return lp, lp
 
         ll = self.logl(x, *self.loglargs, **self.loglkwargs)
-        return lp + ll * beta, ll
+        return lp + (0. if beta == 0 and ll == -np.inf else ll * beta), ll
 
     def vectorized(self, coords, beta):
         """Evaluate walker batches and skip likelihoods outside the prior.
@@ -81,7 +81,7 @@ class PTWrapper(object):
         if np.all(valid):
             ll = self._vector_values(
                 self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
-            return lp + ll * beta, ll
+            return lp + (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta, ll
 
         log_prob = lp.copy()
         log_like = np.full(len(coords), -np.inf)
@@ -90,7 +90,7 @@ class PTWrapper(object):
                 self.logl(coords[valid], *self.loglargs, **self.loglkwargs),
                 np.count_nonzero(valid))
             log_like[valid] = ll
-            log_prob[valid] += ll * beta
+            log_prob[valid] += (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta
         return log_prob, log_like
 
     def _vector_values(self, values, npoints):
