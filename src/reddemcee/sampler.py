@@ -10,7 +10,7 @@
 
 
 from itertools import repeat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from collections import namedtuple, deque
 from collections.abc import Iterable
 
@@ -239,11 +239,44 @@ class LadderAdaptation(object):
 
 
 class PTSampler(LadderAdaptation):
+    @contextmanager
+    def _memory_checkpoints(self):
+        """Do not leave a chain ahead of its RNG if a private run is interrupted."""
+        backend = self.backend
+
+        def checkpoint():
+            return (backend.iteration, backend.ts_accepted.copy(), backend.seeded,
+                    [(b.iteration, b.accepted.copy()) for b in backend],
+                    self._random.get_state(), self._adaptation_iteration,
+                    self.betas, self._swap_move.inverted)
+
+        saved = checkpoint()
+
+        def commit():
+            nonlocal saved
+            saved = checkpoint()
+            return saved[4]
+
+        try:
+            yield commit
+        except BaseException:
+            (backend.iteration, backend.ts_accepted[:], backend.seeded, children,
+             rng, self._adaptation_iteration, self.betas, self._swap_move.inverted) = saved
+            for b, (iteration, accepted) in zip(backend, children):
+                b.iteration = iteration
+                b.accepted[:] = accepted
+            self._random.set_state(rng)
+            backend.random_state = rng
+            if backend.iteration:
+                self._previous_state = backend.get_last_sample()
+            raise
+
     def __setstate__(self, state):
         self.__dict__.update(state)
         # Samplers saved before these optional modes retain their old path.
         self.batch_temperatures = state.get('batch_temperatures', False)
         self.jit = state.get('jit', False)
+        self.vectorise_workers = state.get('vectorise_workers', 1)
 
     def __init__(
         self,
@@ -271,6 +304,7 @@ class PTSampler(LadderAdaptation):
         batch_temperatures=False,
         jit=False,
         seed=None,
+        vectorise_workers=1,
     ):
         """Initialize the adaptive parallel tempering MCMC ensemble sampler.
 
@@ -306,6 +340,9 @@ class PTSampler(LadderAdaptation):
                 Requires batch_temperatures=True; first use includes compilation.
             seed (Optional[int]): Seed a private stream for both proposals and
                 swaps. A saved checkpoint takes precedence when resuming.
+            vectorise_workers (int): Split vectorised likelihood batches across
+                this many local processes using shared memory. Default: one
+                (no subprocesses). Incompatible with an external pool.
 
         """
         # Parse Move
@@ -333,6 +370,12 @@ class PTSampler(LadderAdaptation):
 
         self.pool = pool
         self.vectorise = vectorise
+        if (not isinstance(vectorise_workers, (int, np.integer))
+                or isinstance(vectorise_workers, bool) or vectorise_workers < 1):
+            raise ValueError("vectorise_workers must be a positive integer")
+        self.vectorise_workers = int(vectorise_workers)
+        if self.vectorise_workers > 1 and (not vectorise or pool is not None):
+            raise ValueError("vectorise_workers > 1 requires vectorise=True and pool=None")
         self.blobs_dtype = blobs_dtype
 
         self.ndim = ndim
@@ -356,6 +399,17 @@ class PTSampler(LadderAdaptation):
         # Save the parameter names
         self._parameter_names(parameter_names)
 
+
+    @contextmanager
+    def vectorised_pool(self):
+        """Optionally keep workers alive across multiple sampling calls."""
+        if self.vectorise_workers == 1 or self.log_prob_fn._parallel is not None:
+            yield self
+            return
+        from ._parallel import shared_likelihood
+        capacity = self.nwalkers * (self.ntemps if self.batch_temperatures else 1)
+        with shared_likelihood(self.log_prob_fn, self.vectorise_workers, capacity, self.ndim):
+            yield self
 
     def sample(
         self,
@@ -462,14 +516,18 @@ class PTSampler(LadderAdaptation):
             workspace = {}
         bulk = native is not None and single_write and type(self.backend) is PTBackend
         defer_rng = (defer_rng and not tune and type(self._random) is np.random.RandomState
-                     and (not store or (bulk and type(self.backend) is PTBackend)))
+                     and (not store or (bulk and state.seeded and nsweeps > 2)))
 
         # Inject the progress bar
         total = None if nsteps is None else iterations * yield_step * self.ntemps
 
         with ExitStack() as stack, tqdm(total=total, disable=not progress) as pbar:
+            if self.vectorise_workers > 1:
+                stack.enter_context(self.vectorised_pool())
             if store and hasattr(self.backend, '_write_session'):
                 stack.enter_context(self.backend._write_session())
+            if store and defer_rng:
+                commit = stack.enter_context(self._memory_checkpoints())
             for sweep in range(nsweeps):
                 # SELECT SWAP FROM RANDOM CHOICE
                 swap_move = self._swap_move
@@ -569,12 +627,11 @@ class PTSampler(LadderAdaptation):
                     finally:
                         self._log_like_window = None
                     recent[:, -self.nwalkers:] = state._pack()[2][:, -1000:]
-                if adjustment is None:
-                    pass
-                elif kernels is None:
-                    state = swap_move.adapt(state, adjustment)
-                else:
-                    state = swap_move.adapt(state, adjustment, kernel=kernels[3])
+                if adjustment is not None:
+                    if kernels is None:
+                        state = swap_move.adapt(state, adjustment)
+                    else:
+                        state = swap_move.adapt(state, adjustment, kernel=kernels[3])
 
                 # SAVE
                 self.betas = state.betas
@@ -588,6 +645,9 @@ class PTSampler(LadderAdaptation):
                 else:
                     for t in range(self.ntemps):
                         self._log_like_window[t][-1] = state[t].log_like.copy()
+
+                if defer_rng and store and (sweep + 1) % 64 == 0 and sweep + 1 < nsweeps:
+                    state.random_state = self.backend.random_state = commit()
 
                 # Yield the result as an iterator
                 yield state

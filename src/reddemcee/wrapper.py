@@ -48,6 +48,17 @@ class PTWrapper(object):
     """
     Make logl and logp pickable
     """
+    _parallel = None
+
+    def __getstate__(self):
+        state = vars(self).copy()
+        state.pop('_parallel', None)
+        return state
+
+    def _batch_logl(self, coords):
+        if self._parallel is not None:
+            return self._parallel(coords)
+        return self.logl(coords, *self.loglargs, **self.loglkwargs)
 
     def __init__(self, logl, logp, loglargs, loglkwargs, logpargs, logpkwargs):
         self.logl = logl
@@ -85,19 +96,19 @@ class PTWrapper(object):
             if lp == -np.inf:
                 return np.full(len(coords), lp), np.full(len(coords), lp)
             ll = self._vector_values(
-                self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
+                self._batch_logl(coords), len(coords))
             return lp + (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta, ll
         valid = lp != -np.inf
         if valid.all():
             ll = self._vector_values(
-                self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
+                self._batch_logl(coords), len(coords))
             return lp + (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta, ll
 
         log_prob = lp.copy()
         log_like = np.full(len(coords), -np.inf)
         if valid.any():
             ll = self._vector_values(
-                self.logl(coords[valid], *self.loglargs, **self.loglkwargs),
+                self._batch_logl(coords[valid]),
                 np.count_nonzero(valid))
             log_like[valid] = ll
             log_prob[valid] += (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta
@@ -119,7 +130,7 @@ class PTWrapper(object):
             valid = lp != -np.inf
         if valid is None or valid.all():
             ll = self._vector_values(
-                self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
+                self._batch_logl(coords), len(coords))
             return lp + betas * np.where((betas == 0) & (ll == -np.inf), 0., ll), ll
 
         # Reuse integer indices rather than scanning the same boolean mask
@@ -128,7 +139,7 @@ class PTWrapper(object):
         log_like = np.full(len(coords), -np.inf)
         if len(indices):
             ll = self._vector_values(
-                self.logl(coords.take(indices, axis=0), *self.loglargs, **self.loglkwargs),
+                self._batch_logl(coords.take(indices, axis=0)),
                 len(indices))
             beta = betas[indices]
             # Only beta=0, ll=-inf is removable. NaN and +inf still propagate
@@ -151,7 +162,7 @@ class PTWrapper(object):
             return prior, np.empty(0)
         points = coords if count == len(coords) else supported[:count]
         like = self._vector_values(
-            self.logl(points, *self.loglargs, **self.loglkwargs), count)
+            self._batch_logl(points), count)
         return prior, like
 
     def _vector_values(self, values, npoints, allow_scalar=False):

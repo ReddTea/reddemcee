@@ -177,7 +177,9 @@ def native(monkeypatch):
             return fn(*args)
         return call
 
-    for name in ('split_indices', 'stretch', 'accept_split', 'temperature_swaps', 'mbar_eval', 'bar_pairs'):
+    for name in ('split_indices', 'stretch', 'accept_split', 'temperature_swaps',
+                 'gather_valid', 'rate_adjustment', 'reweight', 'save_batch',
+                 'mbar_eval', 'bar_pairs'):
         monkeypatch.setattr(ck, name, counted(name, getattr(ck, name)))
     return calls
 
@@ -191,10 +193,80 @@ def test_native_matches_fallback(native, monkeypatch, vectorise, batch, mode):
     assert native['stretch'] == native['accept_split'] > 0
     assert native['temperature_swaps'] == 14
     assert native['split_indices'] == (28 if batch else 0)
+    if batch:
+        assert native['save_batch'] == 14
+        assert native['gather_valid'] == 56
+        if mode in ('SAR', 'SMD'):
+            assert native['rate_adjustment'] == 7
+            assert native['reweight'] > 0
     monkeypatch.setattr(moves, '_ck', None)
     expected = sampler(**options)
     expected.run_mcmc(initial(), 7, 2, thin_by=2)
     assert_same(actual, expected)
+
+
+@pytest.mark.parametrize('jit', [False, True])
+def test_bulk_run_checkpoints_match_generator_and_resume(native, jit):
+    if jit:
+        pytest.importorskip('numba')
+    options = dict(vectorise=True, batch_temperatures=True, jit=jit)
+    direct, iterator = sampler(**options), sampler(**options)
+    final = direct.run_mcmc(initial(), 69, 2, thin_by=2)
+    assert_rng(final.random_state, direct._random.get_state())
+    assert native['save_batch'] == 138
+    for state in iterator.sample(initial(), 69, 2, thin_by=2):
+        assert_rng(state.random_state, iterator._random.get_state())
+        assert_rng(state.random_state, iterator.backend.random_state)
+    assert_same(direct, iterator)
+    direct.run_mcmc(None, 5)
+    iterator.run_mcmc(state, 5)
+    assert_same(direct, iterator)
+
+
+def test_failed_deferred_run_keeps_last_matching_rng_checkpoint(native):
+    options = dict(vectorise=True, batch_temperatures=True)
+    calls = 0
+
+    def fail_after_checkpoint(x):
+        nonlocal calls
+        calls += 1
+        if calls == 4 + 2*66 + 1:
+            raise RuntimeError('failed callback')
+        return likelihood(x)
+
+    actual = sampler(**options)
+    actual.log_prob_fn.logl = fail_after_checkpoint
+    with pytest.raises(RuntimeError, match='failed callback'):
+        actual.run_mcmc(initial(), 70)
+    assert actual.iteration == 64
+    actual.run_mcmc(None, 6)
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 70)
+    assert_same(actual, expected)
+
+
+def test_native_reused_buffers_handle_shared_callback_output_and_rejections(native, monkeypatch):
+    scratch = np.empty(52)
+
+    def box(x):
+        scratch[:len(x)] = np.where(np.all(np.abs(x) < 3.5, axis=1), -1., -np.inf)
+        return scratch[:len(x)]
+
+    def supported(x):
+        assert np.all(np.abs(x) < 3.5)
+        scratch[:len(x)] = likelihood(x)
+        return scratch[:len(x)]
+
+    def run():
+        s = PTSampler(13, 2, supported, box, betas=[1., .5, .1, 0.],
+                      seed=17, vectorise=True, batch_temperatures=True, smd_history=True)
+        s.run_mcmc(initial(), 31)
+        return s
+
+    actual = run()
+    assert native['gather_valid'] == 62
+    monkeypatch.setattr(moves, '_ck', None)
+    assert_same(actual, run())
 
 
 def test_native_evidence_matches_scipy(native, monkeypatch):

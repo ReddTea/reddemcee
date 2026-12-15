@@ -51,6 +51,11 @@ With `jit=False` (default), eligible float64 stretch proposals, acceptance
 and swaps use C when available, otherwise NumPy. Check the build with
 `python -c "from reddemcee import _ckernels; print(_ckernels.__file__)"`.
 The extension also accelerates BAR and MBAR, independently of the sampler.
+For batched float64 stretch moves, the native path reuses split and proposal
+buffers, filters unsupported points before the likelihood call, and applies
+tempering and acceptance in C. Treat callback inputs as temporary: copy any
+coordinates you want to keep. SAR/SMD rate adjustments and posterior
+reweighting use C, with NumPy's exponential to preserve ladder rounding.
 For the alternative Numba path, install `python -m pip install -e '.[fast]'`
 and pass `jit=True` with temperature batching. Time JIT warmup separately.
 Callbacks need not be compiled in either mode.
@@ -92,6 +97,13 @@ by retaining the last 1,000 likelihoods per temperature in memory. Adaptation
 sees the pre-swap checkpoint, then the window and stored chain both use the
 swapped endpoint. Resuming a run reads only the previous rows still needed.
 JIT also updates the tempered log probabilities after ladder changes.
+
+With the extension installed, both batched paths can append all temperatures
+to the standard float64 memory backend in one native call. For seeded runs
+using this backend, `run_mcmc` takes RNG checkpoints every 64 sweeps and at
+completion. If a callback fails, the unfinished block rolls back to the
+last checkpoint. Use `sample()` if you need a checkpoint at every yield.
+Tuning, custom RNGs and HDF sessions retain their separate snapshot rules.
 
 The new schedule changes random-draw ordering. A fixed seed is reproducible
 within a mode and environment, but **does not reproduce the old mode's chain**.
