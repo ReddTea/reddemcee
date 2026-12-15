@@ -49,12 +49,14 @@ class PTMove(object):
         pass
 
 
-    def swap(self, state):
+    def swap(self, state, compute_smd=True, kernel=None):
+        if kernel is not None:
+            return self._swap_compiled(state, compute_smd, kernel)
         betas = state.betas
         ntemps, nwalkers, ndim = state.shape
         n_swap_accept = np.zeros(ntemps-1)
-        smd = np.zeros(ntemps-1) if self.smd_hist else None
-        distances = np.zeros(nwalkers) if self.smd_hist else None
+        smd = np.zeros(ntemps-1) if self.smd_hist and compute_smd else None
+        distances = np.zeros(nwalkers) if smd is not None else None
         dbetas = -np.diff(betas)
 
         for t in self.beta_range(ntemps):
@@ -69,30 +71,47 @@ class PTMove(object):
             raccept = np.log(np.random.uniform(size=nwalkers))
             paccept = dbeta * (ll1 - ll2)
 
-            asel = np.nonzero(paccept > raccept)[0]
+            asel = (paccept > raccept).nonzero()[0]
             naccepted = len(asel)
             n_swap_accept[t-1] = naccepted
             if not naccepted:
                 continue
 
-            AA = state_hot.coords[asel]
-            BB = state_cold.coords[asel]
-            if self.smd_hist:
+            AA = state_hot.coords.take(asel, axis=0)
+            BB = state_cold.coords.take(asel, axis=0)
+            if smd is not None:
                 a_min_b = (AA-BB)/self.D_
-                distances[:naccepted] = np.sqrt(np.sum(np.square(a_min_b), axis=1))
+                distances[:naccepted] = np.sqrt(np.square(a_min_b).sum(axis=1))
                 distances[naccepted:] = 0.
                 # Preserve the previous padded reduction order exactly.
-                smd[t-1] = np.mean(distances)
+                smd[t-1] = distances.mean()
 
             state_hot.coords[asel], state_cold.coords[asel] = BB, AA
-            state_hot.log_prob[asel], state_cold.log_prob[asel] = state_cold.log_prob[asel] - dbeta*ll2[asel], state_hot.log_prob[asel] + dbeta*ll1[asel]
-            state_hot.log_like[asel], state_cold.log_like[asel] = ll2[asel], ll1[asel]
+            # Reuse the selected likelihoods for both probability and state updates.
+            hot_ll, cold_ll = ll1[asel], ll2[asel]
+            state_hot.log_prob[asel], state_cold.log_prob[asel] = state_cold.log_prob[asel] - dbeta*cold_ll, state_hot.log_prob[asel] + dbeta*hot_ll
+            state_hot.log_like[asel], state_cold.log_like[asel] = cold_ll, hot_ll
             if state_hot.blobs is not None:
                 state_hot.blobs[asel], state_cold.blobs[asel] = (
                     state_cold.blobs[asel], state_hot.blobs[asel]
                 )
 
         return state, n_swap_accept/nwalkers, smd
+
+    def _swap_compiled(self, state, compute_smd, kernel):
+        ntemps, nwalkers, ndim = state.shape
+        if any(part.blobs is not None for part in state):
+            raise ValueError("Compiled swaps do not support blobs")
+        coords, log_prob, log_like = state._pack()
+        self.inverted = not self.inverted
+        # Generate draws in traversal order, just as the NumPy swap loop does.
+        log_uniform = np.log(np.random.uniform(size=(ntemps-1, nwalkers)))
+        compute_smd = bool(self.smd_hist and compute_smd)
+        counts, distances = kernel(coords, log_prob, log_like, state.betas,
+                                   log_uniform, self.inverted, compute_smd,
+                                   np.broadcast_to(self.D_, (ndim,)))
+        smd = distances.mean(axis=1) if compute_smd else None
+        return state, counts/nwalkers, smd
 
 
     def beta_range(self, ntemps):
@@ -123,12 +142,12 @@ class Move(object):
 
         """
         if subset is None:
-            m1 = m2 = np.nonzero(accepted)[0]
+            m1 = m2 = accepted.nonzero()[0]
         else:
-            m2 = np.nonzero(accepted[subset])[0]
-            m1 = np.nonzero(subset)[0][m2]
+            m2 = accepted[subset].nonzero()[0]
+            m1 = subset.nonzero()[0][m2]
         # Update the old_state with the accepted proposals
-        old_state.coords[m1] = new_state.coords[m2]
+        old_state.coords[m1] = new_state.coords.take(m2, axis=0)
         old_state.log_prob[m1] = new_state.log_prob[m2]
         old_state.log_like[m1] = new_state.log_like[m2]
 
@@ -206,14 +225,17 @@ class RedBlueMove(Move):
         if self.randomize_split:
             model.random.shuffle(inds)
 
+        # Custom update hooks retain the full proposed State and masks.
+        direct_update = getattr(self.update, '__func__', None) is Move.update
+
         # Get the two halves of the ensemble.
         #sets = [state.coords[inds == j] for j in range(self.nsplits)]
         for split in range(self.nsplits):
             S1 = inds == split
-            subset_indices = np.nonzero(S1)[0]
+            subset_indices = S1.nonzero()[0]
 
-            s = state.coords[subset_indices]
-            c = state.coords[np.nonzero(~S1)[0]]
+            s = state.coords.take(subset_indices, axis=0)
+            c = state.coords.take((~S1).nonzero()[0], axis=0)
 
             # Get the move-specific proposal.
             q, factors = self.get_proposal(s, c, model.random)
@@ -240,8 +262,25 @@ class RedBlueMove(Move):
             #print(f'subset = {S1.shape}; accepted = {accepted.shape}')
             #print(f'subset = {S1}; accepted = {accepted}')
             #print(f'q = {q.shape}; new_log_probs = {new_log_probs.shape}')
-            new_state = State(q, log_prob=new_log_probs, log_like=new_log_likes, beta=state.beta, blobs=new_blobs)
-            self.update(state, new_state, accepted, S1)
+            if direct_update and isinstance(q, np.ndarray):
+                # The split indices and compact acceptance mask are already
+                # available; avoid constructing a State and selecting them again.
+                m2 = accept.nonzero()[0]
+                m1 = subset_indices[m2]
+                state.coords[m1] = q.take(m2, axis=0)
+                state.log_prob[m1] = new_log_probs[m2]
+                state.log_like[m1] = new_log_likes[m2]
+                if new_blobs is not None:
+                    if state.blobs is None:
+                        raise ValueError(
+                            "If you start sampling with a given log_prob, "
+                            "you also need to provide the current list of "
+                            "blobs at that position."
+                        )
+                    state.blobs[m1] = new_blobs[m2]
+            else:
+                new_state = State(q, log_prob=new_log_probs, log_like=new_log_likes, beta=state.beta, blobs=new_blobs)
+                self.update(state, new_state, accepted, S1)
 
         return state, accepted
 
@@ -256,11 +295,66 @@ class StretchMove(RedBlueMove):
         #c = np.concatenate(c, axis=0)
         Ns, Nc = len(s), len(c)
         ndim = s.shape[1]
-        zz = ((self.a - 1.0) * random.rand(Ns) + 1) ** 2.0 / self.a
+        zz = ((self.a - 1.0) * random.rand(Ns) + 1) ** 2 / self.a
         factors = (ndim - 1.0) * np.log(zz)
         rint = random.randint(Nc, size=(Ns,))
-        chosen = c[rint]
-        return chosen - (chosen - s) * zz[:, None], factors
+        chosen = c.take(rint, axis=0)
+        q = (chosen - s) * zz[:, None]
+        np.subtract(chosen, q, out=q)
+        return q, factors
+
+    def propose_tempered(self, model, state, kernels=None):
+        """Update independent temperature ensembles in two pooled batches.
+
+        Partners are always chosen within the same temperature. The first
+        half is committed before proposing the second, as in RedBlueMove.
+        """
+        ntemps, nwalkers, ndim = state.shape
+        if nwalkers < 2 or (nwalkers < 2*ndim and not self.live_dangerously):
+            raise RuntimeError("A batched stretch move requires at least twice ndim walkers")
+        if any(part.blobs is not None for part in state):
+            raise ValueError("Batched temperatures do not support blobs")
+        coords, log_prob, log_like = state._pack()
+        betas = state.betas
+        indices = np.tile(np.arange(nwalkers), (ntemps, 1))
+        if self.randomize_split:
+            for row in indices:
+                model.random.shuffle(row)
+        midpoint = (nwalkers + 1) // 2
+        groups = (indices[:, :midpoint], indices[:, midpoint:])
+        temperatures = np.arange(ntemps)[:, None]
+        accepted = np.zeros((ntemps, nwalkers), dtype=bool)
+
+        for split in range(2):
+            active, complement = groups[split], groups[1-split]
+            uniform = model.random.rand(*active.shape)
+            partners = model.random.randint(complement.shape[1], size=active.shape)
+            if kernels is None:
+                zz = ((self.a - 1.) * uniform + 1)**2 / self.a
+                factors = (ndim - 1.) * np.log(zz)
+                sample = coords[temperatures, active]
+                chosen = coords[temperatures, complement[temperatures, partners]]
+                q = chosen - (chosen - sample) * zz[..., None]
+            else:
+                q, factors = kernels[0](coords, active, complement, uniform, partners, self.a)
+            flat_betas = np.repeat(betas, active.shape[1])
+            new_prob, new_like, _ = model.compute_log_prob_fn(q.reshape(-1, ndim), flat_betas)
+            new_prob = new_prob.reshape(active.shape)
+            new_like = new_like.reshape(active.shape)
+            log_uniform = np.log(model.random.rand(*active.shape))
+            if kernels is None:
+                accept = factors + new_prob - log_prob[temperatures, active] > log_uniform
+                accepted[temperatures, active] = accept
+                rows, columns = accept.nonzero()
+                walkers = active[rows, columns]
+                coords[rows, walkers] = q[rows, columns]
+                log_prob[rows, walkers] = new_prob[rows, columns]
+                log_like[rows, walkers] = new_like[rows, columns]
+            else:
+                kernels[1](coords, log_prob, log_like, accepted, active,
+                           q, factors, new_prob, new_like, log_uniform)
+
+        return state, accepted
 
 
 class DifferentialEvolutionMove(RedBlueMove):

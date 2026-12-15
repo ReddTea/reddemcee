@@ -49,7 +49,24 @@ class PTState(object):
             self.ntemps, self.nwalkers, self.ndim = coords.shape
         
         self.random_state = None
+        self._packed = None
         self.states = [State(coords[t], copy=copy) for t in range(self.ntemps)]
+
+    def _pack(self):
+        """Share contiguous current-ensemble buffers with batched kernels.
+
+        Only a live sweep is packed, never historical chain storage. Each
+        child keeps a non-overlapping view, so swaps and adaptation see the
+        same values without repeated packing/unpacking between kernels.
+        """
+        if self._packed is None:
+            names = ('coords', 'log_prob', 'log_like')
+            self._packed = tuple(np.array([getattr(part, name) for part in self])
+                                 for name in names)
+            for t, part in enumerate(self):
+                for name, values in zip(names, self._packed):
+                    setattr(part, name, values[t])
+        return self._packed
 
 
     def __getitem__(self, n):

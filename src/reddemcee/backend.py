@@ -97,12 +97,13 @@ class PTBackend(object):
         # Save temperature swapped/adapted state
         for t, backend in enumerate(self):
             last = backend.iteration - 1
-            backend.chain[last, :, :] = states[t].coords
-            backend.log_like[last, :] = states[t].log_like
-            backend.log_prob[last, :] = states[t].log_prob
-            backend.beta_history[last] = states[t].beta
+            state = states[t]
+            backend.chain[last] = state.coords
+            backend.log_like[last] = state.log_like
+            backend.log_prob[last] = state.log_prob
+            backend.beta_history[last] = state.beta
             if backend.blobs is not None:
-                backend.blobs[last] = states[t].blobs
+                backend.blobs[last] = state.blobs
 
         self.random_state = states.random_state
 
@@ -401,11 +402,14 @@ class Backend_plus(object):
         """Returns ``True`` if the model includes blobs"""
         return self.blobs is not None
 
-    def _check_blobs(self, blobs):
-        has_blobs = self.has_blobs()
+    def _check_blobs(self, blobs, has_blobs=None, iteration=None):
+        if has_blobs is None:
+            has_blobs = self.has_blobs()
         if has_blobs and blobs is None:
             raise ValueError("inconsistent use of blobs")
-        if self.iteration > 0 and blobs is not None and not has_blobs:
+        if iteration is None:
+            iteration = self.iteration
+        if iteration > 0 and blobs is not None and not has_blobs:
             raise ValueError("inconsistent use of blobs")
 
     def grow(self, ngrow, blobs):
@@ -437,10 +441,13 @@ class Backend_plus(object):
         for name, buffer in self._buffers.items():
             setattr(self, name, buffer[:required])
 
-    def _check(self, state, accepted):
-        self._check_blobs(state.blobs)
-        nwalkers, ndim = self.shape
-        has_blobs = self.has_blobs()
+    def _check(self, state, accepted, shape=None, has_blobs=None, iteration=None):
+        # Disk backends can pass metadata from an already open group instead
+        # of reopening the file for each shape, blob and iteration check.
+        if has_blobs is None:
+            has_blobs = self.has_blobs()
+        self._check_blobs(state.blobs, has_blobs, iteration)
+        nwalkers, ndim = self.shape if shape is None else shape
         if state.coords.shape != (nwalkers, ndim):
             raise ValueError(
                 "invalid coordinate dimensions; expected {0}".format(
@@ -475,12 +482,13 @@ class Backend_plus(object):
         """
         self._check(state, accepted)
 
-        self.chain[self.iteration, :, :] = state.coords
-        self.log_like[self.iteration, :] = state.log_like
-        self.log_prob[self.iteration, :] = state.log_prob
-        self.beta_history[self.iteration] = state.beta
+        iteration = self.iteration
+        self.chain[iteration] = state.coords
+        self.log_like[iteration] = state.log_like
+        self.log_prob[iteration] = state.log_prob
+        self.beta_history[iteration] = state.beta
         if state.blobs is not None:
-            self.blobs[self.iteration, :] = state.blobs
+            self.blobs[iteration] = state.blobs
         self.accepted += accepted
         self.iteration += 1
 

@@ -41,11 +41,11 @@ def make_sampler(**kwargs):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("beta", [0.0, 0.37, 1.0])
-def test_scalar_and_vectorized_evaluation_match(dtype, beta):
+def test_scalar_and_vectorised_evaluation_match(dtype, beta):
     coords = np.random.RandomState(5).normal(size=(16, 3)).astype(dtype)
     coords[0] = 5  # Outside the normalized prior, including at beta zero.
     scalar = make_sampler().compute_log_prob(coords, beta)
-    batch = make_sampler(vectorize=True).compute_log_prob(coords, beta)
+    batch = make_sampler(vectorise=True).compute_log_prob(coords, beta)
     np.testing.assert_array_equal(scalar[0], batch[0])
     np.testing.assert_array_equal(scalar[1], batch[1])
     assert scalar[2] is None and batch[2] is None
@@ -54,7 +54,7 @@ def test_scalar_and_vectorized_evaluation_match(dtype, beta):
     assert not np.shares_memory(scalar[0], scalar[1])
 
 
-def test_vectorized_likelihood_skips_prior_rejections_and_receives_a_batch():
+def test_vectorised_likelihood_skips_prior_rejections_and_receives_a_batch():
     calls = []
 
     def likelihood(coords):
@@ -64,7 +64,7 @@ def test_vectorized_likelihood_skips_prior_rejections_and_receives_a_batch():
         return log_like(coords)
 
     sampler = PTSampler(16, 3, likelihood, log_prior, betas=[1, .2, 0],
-                        adapt_mode="NONE", vectorize=True)
+                        adapt_mode="NONE", vectorise=True)
     coords = np.zeros((16, 3))
     coords[[0, 5]] = 10
     sampler.compute_log_prob(coords, 0)
@@ -74,15 +74,15 @@ def test_vectorized_likelihood_skips_prior_rejections_and_receives_a_batch():
     assert calls == []
 
 
-@pytest.mark.parametrize("vectorize", [False, True])
+@pytest.mark.parametrize("vectorise", [False, True])
 @pytest.mark.parametrize("outside_prior", [False, True])
 @pytest.mark.parametrize("beta", [0., .2])
-def test_zero_temperature_preserves_prior_and_negative_infinite_likelihood(vectorize, outside_prior, beta):
+def test_zero_temperature_preserves_prior_and_negative_infinite_likelihood(vectorise, outside_prior, beta):
     def likelihood(q):
         return np.where(np.asarray(q)[..., 0] > 0, -np.inf, -1.)
 
     sampler = PTSampler(16, 3, likelihood, log_prior, betas=[1., .2, 0.],
-                        adapt_mode="NONE", vectorize=vectorize)
+                        adapt_mode="NONE", vectorise=vectorise)
     coords = np.zeros((16, 3))
     coords[0, 0] = 1.
     if outside_prior:
@@ -95,10 +95,10 @@ def test_zero_temperature_preserves_prior_and_negative_infinite_likelihood(vecto
         assert lp[1] == ll[1] == -np.inf
 
 
-@pytest.mark.parametrize("vectorize", [False, True])
-def test_zero_temperature_still_rejects_nan_likelihood(vectorize):
+@pytest.mark.parametrize("vectorise", [False, True])
+def test_zero_temperature_still_rejects_nan_likelihood(vectorise):
     sampler = PTSampler(16, 3, lambda q: np.nan, log_prior,
-                        betas=[1., .2, 0.], vectorize=vectorize)
+                        betas=[1., .2, 0.], vectorise=vectorise)
     with pytest.raises(ValueError, match="returned NaN"):
         sampler.compute_log_prob(np.zeros((16, 3)), 0.)
 
@@ -120,8 +120,8 @@ def test_evidence_rejects_zero_likelihood_draws(estimator):
         estimator(betas, log_likelihood)
 
 
-@pytest.mark.parametrize("vectorize", [False, True])
-def test_hard_likelihood_support_samples_prior_at_zero_temperature(vectorize):
+@pytest.mark.parametrize("vectorise", [False, True])
+def test_hard_likelihood_support_samples_prior_at_zero_temperature(vectorise):
     def prior(q):
         return np.where(np.abs(np.asarray(q)[..., 0]) < 2, -np.log(4.), -np.inf)
 
@@ -130,7 +130,7 @@ def test_hard_likelihood_support_samples_prior_at_zero_temperature(vectorize):
         return np.where(x < 0, -x*x, -np.inf)
 
     sampler = PTSampler(12, 1, likelihood, prior, betas=[1., .5, 0.],
-                        vectorize=vectorize, adapt_mode="SAR")
+                        vectorise=vectorise, adapt_mode="SAR")
     initial = np.tile(np.linspace(-.9, -.1, 12)[None, :, None], (3, 1, 1))
     np.random.seed(43)
     with np.errstate(invalid="raise", divide="raise"):
@@ -143,10 +143,10 @@ def test_hard_likelihood_support_samples_prior_at_zero_temperature(vectorize):
         sampler.get_evidence_ss()
 
 
-@pytest.mark.parametrize("vectorize", [False, True])
-def test_positive_infinite_likelihood_is_rejected(vectorize):
+@pytest.mark.parametrize("vectorise", [False, True])
+def test_positive_infinite_likelihood_is_rejected(vectorise):
     sampler = PTSampler(16, 3, lambda q: np.inf, log_prior,
-                        betas=[1., .2, 0.], vectorize=vectorize)
+                        betas=[1., .2, 0.], vectorise=vectorise)
     with pytest.raises(ValueError, match="positive infinity"):
         sampler.compute_log_prob(np.zeros((16, 3)), 1.)
 
@@ -161,9 +161,9 @@ def test_likelihood_based_adaptation_rejects_nonfinite_samples(mode):
             sampler.calc_dss()
 
 
-def test_vectorized_constant_functions_and_shape_validation():
+def test_vectorised_constant_functions_and_shape_validation():
     sampler = PTSampler(16, 3, lambda q: 2., lambda q: -3.,
-                        betas=[1, .2, 0], vectorize=True)
+                        betas=[1, .2, 0], vectorise=True)
     lp, ll, blobs = sampler.compute_log_prob(np.zeros((16, 3)), .5)
     np.testing.assert_array_equal(lp, np.full(16, -2.))
     np.testing.assert_array_equal(ll, np.full(16, 2.))
@@ -173,10 +173,26 @@ def test_vectorized_constant_functions_and_shape_validation():
         sampler.compute_log_prob(np.zeros((16, 3)), .5)
 
 
+@pytest.mark.parametrize("npoints", [0, 1, 16])
+@pytest.mark.parametrize("beta", [0., .5, 1.])
+def test_scalar_rejecting_prior_skips_likelihood_and_owns_both_outputs(npoints, beta):
+    def likelihood(coords):
+        raise AssertionError("A rejecting constant prior must skip the likelihood")
+
+    sampler = PTSampler(16, 3, likelihood, lambda coords: -np.inf,
+                        betas=[1, .2, 0], vectorise=True)
+    lp, ll, blobs = sampler.compute_log_prob(np.zeros((npoints, 3)), beta)
+    assert lp.shape == ll.shape == (npoints,)
+    np.testing.assert_array_equal(lp, -np.inf)
+    np.testing.assert_array_equal(ll, -np.inf)
+    assert not np.shares_memory(lp, ll)
+    assert blobs is None
+
+
 def test_batch_outputs_detach_coordinate_views_and_shared_callback_scratch():
     coords = np.random.RandomState(44).normal(size=(16, 3))
     sampler = PTSampler(16, 3, lambda q: q[:, 0], lambda q: 0.,
-                        betas=[1, .2, 0], vectorize=True)
+                        betas=[1, .2, 0], vectorise=True)
     lp, ll, _ = sampler.compute_log_prob(coords, .5)
     expected = coords[:, 0].copy()
     assert not np.shares_memory(ll, coords)
@@ -194,7 +210,7 @@ def test_batch_outputs_detach_coordinate_views_and_shared_callback_scratch():
         scratch[:len(q)] = q[:, 0]
         return scratch[:len(q)]
 
-    sampler = PTSampler(16, 3, likelihood, prior, betas=[1, .2, 0], vectorize=True)
+    sampler = PTSampler(16, 3, likelihood, prior, betas=[1, .2, 0], vectorise=True)
     lp, ll, _ = sampler.compute_log_prob(coords, .5)
     np.testing.assert_array_equal(lp, -np.sum(coords ** 2, axis=1) + .5 * coords[:, 0])
     np.testing.assert_array_equal(ll, coords[:, 0])
@@ -206,7 +222,7 @@ def test_float32_beta_batch_calculates_float64_values_with_matching_precision():
     coords = np.random.RandomState(12).normal(size=(16, 3)).astype(np.float32)
     beta = np.float32(.37)
     scalar = make_sampler().compute_log_prob(coords, beta)
-    batch = make_sampler(vectorize=True).compute_log_prob(coords, beta)
+    batch = make_sampler(vectorise=True).compute_log_prob(coords, beta)
     assert batch[0].dtype == batch[1].dtype == np.float64
     np.testing.assert_allclose(batch[0], scalar[0], rtol=2e-7)
     np.testing.assert_allclose(batch[1], scalar[1], rtol=2e-7)
@@ -255,9 +271,9 @@ def test_singleton_scalar_arrays_and_custom_blob_wrappers_remain_supported():
     np.testing.assert_allclose(blobs[:, 0], coords[:, 0])
 
 
-@pytest.mark.parametrize("vectorize", [False, True])
-def test_invalid_positions_and_nan_probabilities_raise(vectorize):
-    sampler = make_sampler(vectorize=vectorize)
+@pytest.mark.parametrize("vectorise", [False, True])
+def test_invalid_positions_and_nan_probabilities_raise(vectorise):
+    sampler = make_sampler(vectorise=vectorise)
     for value, message in ((np.inf, "infinite"), (np.nan, "NaN")):
         coords = np.zeros((16, 3))
         coords[0, 0] = value
@@ -295,9 +311,9 @@ def test_rng_snapshot_frequency_preserves_exported_state(tune):
 
 def test_batched_and_scalar_sampling_preserve_seeded_trajectories():
     chains = []
-    for vectorize in (False, True):
+    for vectorise in (False, True):
         with seeded(903) as (rng, swap_seed):
-            sampler = make_sampler(vectorize=vectorize)
+            sampler = make_sampler(vectorise=vectorise)
             np.random.seed(swap_seed)
             sampler.run_mcmc(rng.normal(size=(3, 16, 3)), 12, 2)
             chains.append(sampler.get_chain())

@@ -6,6 +6,7 @@ import pytest
 from reddemcee import PTSampler
 from reddemcee.moves import StretchMove
 from reddemcee.utils import get_ss
+import reddemcee.sampler as sampler_module
 
 
 def log_like(coords):
@@ -95,3 +96,71 @@ def test_weighted_identical_moves_preserve_single_move_trajectory_and_rng(store,
         else:
             for actual, expected in zip(arrays, reference):
                 np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("store", [True, False])
+@pytest.mark.parametrize("mode", ["SAR", "SMD", "ETL"])
+@pytest.mark.parametrize("nsteps", [1, 3])
+def test_skipping_initial_smd_preserves_adaptation_histories_and_rng(store, mode, nsteps):
+    initial = np.random.RandomState(91).normal(size=(4, 12, 2))
+    reference = None
+    for always_compute_smd in (True, False):
+        np.random.seed(22)
+        sampler = PTSampler(12, 2, log_like, log_prior, betas=[1, .5, .1, 0],
+                            adapt_mode=mode, smd_history=True, tsw_history=True)
+        if always_compute_smd:
+            original_swap = sampler._swap_move.swap
+            sampler._swap_move.swap = lambda state, compute_smd=True: original_swap(state)
+        state = sampler.run_mcmc(initial, 4, nsteps, store=store, thin_by=2)
+        state = sampler.run_mcmc(None, 3, nsteps, store=store, thin_by=2)
+        arrays = [np.stack([getattr(part, name) for part in state])
+                  for name in ("coords", "log_prob", "log_like", "beta")]
+        arrays.extend([sampler.ts_accepted, sampler.smd])
+        if store:
+            arrays.extend([sampler.get_chain(), sampler.get_log_prob(),
+                           sampler.get_log_like(), sampler.get_betas(),
+                           sampler.get_tsw(), sampler.get_smd(), sampler.backend.accepted])
+        for rng in (sampler._random.get_state(), np.random.get_state()):
+            arrays.extend([rng[1], np.asarray(rng[2:])])
+        if reference is None:
+            reference = arrays
+        else:
+            for actual, expected in zip(arrays, reference):
+                np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("nsteps,thin_by", [(1, 1), (2, 3), (3, 2)])
+def test_progress_counts_all_proposals_and_does_not_change_thinned_sampling(monkeypatch, nsteps, thin_by):
+    bars = []
+
+    class Progress:
+        def __init__(self, total, disable):
+            self.total = total
+            self.disable = disable
+            self.updates = 0
+            bars.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def update(self, count):
+            self.updates += count
+
+    monkeypatch.setattr(sampler_module, "tqdm", Progress)
+    initial = np.random.RandomState(91).normal(size=(3, 12, 2))
+    reference = None
+    for progress in (False, True):
+        np.random.seed(22)
+        sampler = PTSampler(12, 2, log_like, log_prior, betas=[1, .5, 0])
+        sampler.run_mcmc(initial, 4, nsteps, thin_by=thin_by, progress=progress)
+        assert sampler.get_chain().shape == (3, 4*nsteps, 12, 2)
+        assert bars[-1].total == 4*nsteps*thin_by*3
+        assert bars[-1].updates == (bars[-1].total if progress else 0)
+        actual = sampler.get_chain()
+        if reference is None:
+            reference = actual
+        else:
+            np.testing.assert_array_equal(actual, reference)

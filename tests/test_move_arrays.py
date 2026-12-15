@@ -86,18 +86,68 @@ class LegacyStretchMove(LegacyRedBlueMove, StretchMove):
     (StretchMove, LegacyStretchMove),
 ])
 @pytest.mark.parametrize("nwalkers", [32, 127])
-def test_move_trajectories_and_random_draws_match_previous_indexing(factory, reference_factory, nwalkers):
-    coords = np.random.RandomState(9).normal(size=(nwalkers, 3))
+@pytest.mark.parametrize("nsplits", [2, 3, 4])
+@pytest.mark.parametrize("randomize_split", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("ndim", [2, 8])
+def test_move_trajectories_and_random_draws_match_previous_indexing(factory, reference_factory, nwalkers, nsplits, randomize_split, dtype, ndim):
+    coords = np.random.RandomState(9).normal(size=(nwalkers, ndim)).astype(dtype)
     actual, expected = state_at(coords), state_at(coords)
     actual_model = SimpleNamespace(random=np.random.RandomState(15), compute_log_prob_fn=evaluate)
     expected_model = SimpleNamespace(random=np.random.RandomState(15), compute_log_prob_fn=evaluate)
-    move, reference = factory(), reference_factory()
+    move = factory(nsplits=nsplits, randomize_split=randomize_split)
+    reference = reference_factory(nsplits=nsplits, randomize_split=randomize_split)
     for _ in range(20):
         actual, accepted = move.propose(actual_model, actual)
         expected, expected_accepted = reference.propose(expected_model, expected)
         np.testing.assert_array_equal(accepted, expected_accepted)
         assert_state_equal(actual, expected)
         assert_random_state_equal(actual_model.random.get_state(), expected_model.random.get_state())
+
+
+def test_custom_update_hook_keeps_proposed_states_and_split_masks():
+    class RecordingMove(StretchMove):
+        def __init__(self):
+            super().__init__(nsplits=3)
+            self.updates = []
+
+        def update(self, old_state, new_state, accepted, subset=None):
+            assert isinstance(new_state, State)
+            assert subset.shape == accepted.shape
+            self.updates.append(subset.copy())
+            return super().update(old_state, new_state, accepted, subset)
+
+    coords = np.random.RandomState(9).normal(size=(31, 3))
+    actual, expected = state_at(coords), state_at(coords)
+    actual_model = SimpleNamespace(random=np.random.RandomState(15), compute_log_prob_fn=evaluate)
+    expected_model = SimpleNamespace(random=np.random.RandomState(15), compute_log_prob_fn=evaluate)
+    move, reference = RecordingMove(), StretchMove(nsplits=3)
+    for _ in range(5):
+        actual, accepted = move.propose(actual_model, actual)
+        expected, expected_accepted = reference.propose(expected_model, expected)
+        np.testing.assert_array_equal(accepted, expected_accepted)
+        assert_state_equal(actual, expected)
+        assert_random_state_equal(actual_model.random.get_state(), expected_model.random.get_state())
+    assert len(move.updates) == 15
+    for start in range(0, len(move.updates), 3):
+        np.testing.assert_array_equal(np.sum(move.updates[start:start+3], axis=0), 1)
+
+
+@pytest.mark.parametrize("a", [1.1, 2., 4.])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_stretch_temporaries_preserve_proposals_for_different_scales(a, dtype):
+    rng = np.random.RandomState(9)
+    sample = rng.normal(size=(31, 8)).astype(dtype)
+    complement = rng.normal(size=(32, 8)).astype(dtype)
+    sample_before, complement_before = sample.copy(), complement.copy()
+    actual_rng, expected_rng = np.random.RandomState(15), np.random.RandomState(15)
+    actual = StretchMove(a=a).get_proposal(sample, complement, actual_rng)
+    expected = LegacyStretchMove(a=a).get_proposal(sample, complement, expected_rng)
+    for values, reference in zip(actual, expected):
+        np.testing.assert_array_equal(values, reference)
+    np.testing.assert_array_equal(sample, sample_before)
+    np.testing.assert_array_equal(complement, complement_before)
+    assert_random_state_equal(actual_rng.get_state(), expected_rng.get_state())
 
 
 @pytest.mark.parametrize("subset_mode", ["full", "even", "empty"])

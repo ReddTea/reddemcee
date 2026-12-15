@@ -9,7 +9,7 @@
 # **DEL  : DELETE AT SOME POINT
 
 
-from itertools import product as iter_prod, repeat
+from itertools import repeat
 from collections import namedtuple, deque
 from collections.abc import Iterable
 
@@ -198,6 +198,12 @@ class LadderAdaptation(object):
 
 
 class PTSampler(LadderAdaptation):
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Samplers saved before these optional modes retain their old path.
+        self.batch_temperatures = state.get('batch_temperatures', False)
+        self.jit = state.get('jit', False)
+
     def __init__(
         self,
         nwalkers,
@@ -213,7 +219,7 @@ class PTSampler(LadderAdaptation):
         logpargs=None,
         logpkwargs=None,
         backend=None,
-        vectorize=False,
+        vectorise=False,
         blobs_dtype=None,
         smd_history=False,
         tsw_history=True,
@@ -221,6 +227,8 @@ class PTSampler(LadderAdaptation):
         adapt_nu=1,
         adapt_mode='SAR',
         parameter_names: Optional[Union[Dict[str, int], List[str]]] = None,
+        batch_temperatures=False,
+        jit=False,
     ):
         """Initialize the adaptive parallel tempering MCMC ensemble sampler.
 
@@ -238,7 +246,7 @@ class PTSampler(LadderAdaptation):
             logpargs (Optional[tuple]): Positional arguments for the log-prior function.
             logpkwargs (Optional[dict]): Keyword arguments for the log-prior function.
             backend (Optional[Backend]): A backend object for storing the chain.
-            vectorize (Optional[bool]): Evaluate the prior and likelihood on
+            vectorise (Optional[bool]): Evaluate the prior and likelihood on
                 arrays of shape (npoints, ndim), returning one value per point
                 or a scalar constant. Likelihoods skip prior-rejected points.
                 This bypasses pool and does not support parameter_names.
@@ -249,10 +257,27 @@ class PTSampler(LadderAdaptation):
             adapt_nu (Optional[int]): Adaptation rate.
             adapt_mode (Optional[int]): Adaptation mode.
             parameter_names (Optional[Union[Dict[str, int], List[str]]]): Parameter names.
+            batch_temperatures (bool): Batch vectorised evaluations across all
+                temperatures. Requires a single built-in two-split StretchMove.
+                This changes random draw ordering, not the target distribution.
+            jit (bool): Fuse batched proposal/update kernels with optional Numba.
+                Requires batch_temperatures=True; first use includes compilation.
 
         """
         # Parse Move
         self._parse_moves(moves, tsw_history, smd_history)
+        self.batch_temperatures = bool(batch_temperatures)
+        self.jit = bool(jit)
+        if self.batch_temperatures:
+            if not vectorise:
+                raise ValueError("batch_temperatures=True requires vectorise=True")
+            if len(self._moves) != 1 or type(self._moves[0]) is not StretchMove or self._moves[0].nsplits != 2:
+                raise ValueError("Batched temperatures require a single built-in two-split StretchMove")
+        if self.jit:
+            if not self.batch_temperatures:
+                raise ValueError("jit=True requires batch_temperatures=True")
+            from ._compiled import get_batch_kernels
+            get_batch_kernels()
         
         self.config_adaptation_halflife = adapt_tau
         self.config_adaptation_rate = adapt_nu
@@ -263,7 +288,7 @@ class PTSampler(LadderAdaptation):
         self.z_nsim = 1000 
 
         self.pool = pool
-        self.vectorize = vectorize
+        self.vectorise = vectorise
         self.blobs_dtype = blobs_dtype
 
         self.ndim = ndim
@@ -314,6 +339,8 @@ class PTSampler(LadderAdaptation):
 
         """
         self._check_sample_init(nsteps, store, thin_by)
+        if self.batch_temperatures and tune:
+            raise ValueError("Batched temperatures do not support tune=True")
         # modify swap move in case of smd
         #self._swap_move.D_ = self.D_
 
@@ -322,6 +349,8 @@ class PTSampler(LadderAdaptation):
 
         # Check and Initialize states
         self._init_states(state)
+        if self.batch_temperatures and any(part.blobs is not None for part in state):
+            raise ValueError("Batched temperatures do not support blobs")
 
         # Thin
         thin_by = int(thin_by)
@@ -345,6 +374,10 @@ class PTSampler(LadderAdaptation):
         # Set up a wrapper around the relevant model functions
         map_fn = self.pool.map if self.pool is not None else map
         model = self._create_model(map_fn)
+        kernels = None
+        if self.jit:
+            from ._compiled import get_batch_kernels
+            kernels = get_batch_kernels()
 
         # Inject the progress bar
         total = None if nsteps is None else iterations * yield_step * self.ntemps
@@ -354,36 +387,53 @@ class PTSampler(LadderAdaptation):
             for _ in range(nsweeps):
                 # SELECT SWAP FROM RANDOM CHOICE
                 swap_move = self._swap_move
-                state, self.ts_accepted, self.smd = swap_move.swap(state)
+                # Only the final swap diagnostics enter adaptation and history.
+                if kernels is None:
+                    state, self.ts_accepted, self.smd = swap_move.swap(state, compute_smd=False)
+                else:
+                    state, self.ts_accepted, self.smd = swap_move.swap(state, compute_smd=False, kernel=kernels[2])
 
-                for t in range(self.ntemps):
-                    for _, _ in iter_prod(range(nsteps), range(yield_step)):
-                        # Choose a random move
-                        if len(self._moves) == 1 and self._weights[0] == 1.0:
-                            # Preserve the draw used by choice(..., p=[1.0]).
-                            self._random.random_sample()
-                            move = self._moves[0]
-                        else:
-                            index = self._random.choice(len(self._moves), p=self._weights)
-                            move = self._moves[index]
-
-                        # Propose
-                        state[t], accepted = move.propose(model, state[t])
-                        if tune:
-                            state.random_state = self._random.get_state()
-
-                        if tune:
-                            move.tune(state[t], accepted)
-
-                        # Save the new step
-                        if (i + 1) % checkpoint_step == 0:
-                            if store:
-                                self.backend[t].save_step(state[t], accepted)
+                if self.batch_temperatures:
+                    for step in range(nsteps * yield_step):
+                        state, accepted = self._moves[0].propose_tempered(model, state, kernels)
+                        if (step + 1) % checkpoint_step == 0:
+                            for t in range(self.ntemps):
+                                if store:
+                                    self.backend[t].save_step(state[t], accepted[t])
+                                else:
+                                    self._log_like_window[t].append(state[t].log_like.copy())
+                        if progress:
+                            pbar.update(self.ntemps)
+                else:
+                    for t in range(self.ntemps):
+                        for _ in range(nsteps * yield_step):
+                            # Choose a random move
+                            if len(self._moves) == 1 and self._weights[0] == 1.0:
+                                # Preserve the draw used by choice(..., p=[1.0]).
+                                self._random.random_sample()
+                                move = self._moves[0]
                             else:
-                                self._log_like_window[t].append(state[t].log_like.copy())
+                                index = self._random.choice(len(self._moves), p=self._weights)
+                                move = self._moves[index]
 
-                        pbar.update(1)
-                        i += 1
+                            # Propose
+                            state[t], accepted = move.propose(model, state[t])
+                            if tune:
+                                state.random_state = self._random.get_state()
+
+                            if tune:
+                                move.tune(state[t], accepted)
+
+                            # Save the new step
+                            if (i + 1) % checkpoint_step == 0:
+                                if store:
+                                    self.backend[t].save_step(state[t], accepted)
+                                else:
+                                    self._log_like_window[t].append(state[t].log_like.copy())
+
+                            if progress:
+                                pbar.update(1)
+                            i += 1
 
                 # Persist the final proposal RNG state once per sweep. Tuning
                 # retains the per-proposal snapshots expected by custom moves.
@@ -391,7 +441,10 @@ class PTSampler(LadderAdaptation):
                     state.random_state = self._random.get_state()
 
                 # TEMPERATURE SWAP
-                state, self.ts_accepted, self.smd = swap_move.swap(state)
+                if kernels is None:
+                    state, self.ts_accepted, self.smd = swap_move.swap(state)
+                else:
+                    state, self.ts_accepted, self.smd = swap_move.swap(state, kernel=kernels[2])
 
                 # TEMPERATURE LADDER ADAPTATION
                 self._adaptation_iteration += nsteps
@@ -408,6 +461,10 @@ class PTSampler(LadderAdaptation):
                 self.betas = state.betas
                 # Yield the result as an iterator
                 yield state
+                # A caller can replace child arrays between yielded sweeps.
+                # Repack once on the next sweep, rather than retaining stale views.
+                if self.batch_temperatures:
+                    state._packed = None
 
 
     def run_mcmc(self, initial_state, nsweeps=1, nsteps=1, **kwargs):
@@ -513,7 +570,7 @@ class PTSampler(LadderAdaptation):
 
         This method calculates the log-probability for each walker given their
         coordinates and the inverse temperature. It handles parameter naming,
-        vectorization, and parallel processing.
+        vectorisation, and parallel processing.
 
         Args:
             coords (ndarray): The coordinates of the walkers.
@@ -530,7 +587,7 @@ class PTSampler(LadderAdaptation):
         p = coords
 
         # Check that the parameters are in physical ranges.
-        if not np.all(np.isfinite(p)):
+        if not np.isfinite(p).all():
             if np.any(np.isinf(p)):
                 raise ValueError("At least one parameter value was infinite")
             raise ValueError("At least one parameter value was NaN")
@@ -538,8 +595,8 @@ class PTSampler(LadderAdaptation):
         if self.params_are_named:
             p = ndarray_to_list_of_dicts(p, self.parameter_names)
 
-        if self.vectorize:
-            log_prob, log_like = self.log_prob_fn.vectorized(p, beta)
+        if self.vectorise:
+            log_prob, log_like = self.log_prob_fn.vectorised(p, beta)
             blobs = None
         else:
             map_func = self.pool.map if self.pool is not None else map
@@ -568,7 +625,7 @@ class PTSampler(LadderAdaptation):
                 except Exception as e:
                     raise ValueError(f"Error in log_prob_fn: {e}") from e
 
-        max_log_prob = np.max(log_prob, initial=-np.inf)
+        max_log_prob = log_prob.max(initial=-np.inf)
         if np.isnan(max_log_prob):
             raise ValueError("Probability function returned NaN")
         if max_log_prob == np.inf:
@@ -993,7 +1050,7 @@ class PTSampler(LadderAdaptation):
         self.params_are_named: bool = parameter_names is not None
         if self.params_are_named:
             assert isinstance(parameter_names, (list, dict))
-            assert not self.vectorize, "Named parameters with vectorization unsupported for now"
+            assert not self.vectorise, "Named parameters with vectorisation unsupported for now"
 
             if isinstance(parameter_names, list):
                 assert len(parameter_names) == self.ndim, "Name all parameters or set `parameter_names` to `None`"

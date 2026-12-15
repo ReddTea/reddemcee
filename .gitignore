@@ -48,3 +48,6 @@ tests/*
 !tests/test_probability_arrays.py
 !tests/test_state_arrays.py
 !tests/test_sampler_storage.py
+!tests/benchmark_sampling.py
+!tests/benchmark_storage.py
+!tests/test_batched_temperatures.py

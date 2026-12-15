@@ -68,24 +68,34 @@ class PTWrapper(object):
         ll = self.logl(x, *self.loglargs, **self.loglkwargs)
         return lp + (0. if beta == 0 and ll == -np.inf else ll * beta), ll
 
-    def vectorized(self, coords, beta):
+    def vectorised(self, coords, beta):
         """Evaluate walker batches and skip likelihoods outside the prior.
 
         Callbacks receive ``(npoints, ndim)`` coordinates and return one value
         per point, or a scalar constant.
         """
         coords = np.asarray(coords)
+        if isinstance(beta, np.ndarray) and beta.ndim:
+            return self._vectorised_betas(coords, beta)
         lp = self._vector_values(
-            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords))
+            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords),
+            allow_scalar=True)
+        if isinstance(lp, float):
+            # Constant priors need neither a full prior array nor a valid mask.
+            if lp == -np.inf:
+                return np.full(len(coords), lp), np.full(len(coords), lp)
+            ll = self._vector_values(
+                self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
+            return lp + (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta, ll
         valid = lp != -np.inf
-        if np.all(valid):
+        if valid.all():
             ll = self._vector_values(
                 self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
             return lp + (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta, ll
 
         log_prob = lp.copy()
         log_like = np.full(len(coords), -np.inf)
-        if np.any(valid):
+        if valid.any():
             ll = self._vector_values(
                 self.logl(coords[valid], *self.loglargs, **self.loglkwargs),
                 np.count_nonzero(valid))
@@ -93,12 +103,41 @@ class PTWrapper(object):
             log_prob[valid] += (np.where(np.isneginf(ll), 0., ll) if beta == 0 else ll) * beta
         return log_prob, log_like
 
-    def _vector_values(self, values, npoints):
+    def _vectorised_betas(self, coords, betas):
+        """Evaluate a flattened batch containing several temperatures."""
+        betas = np.asarray(betas)
+        if betas.shape != (len(coords),):
+            raise ValueError("Supply one beta per point in a temperature batch")
+        lp = self._vector_values(
+            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords))
+        valid = lp != -np.inf
+        if valid.all():
+            ll = self._vector_values(
+                self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
+            tempered = np.where((betas == 0) & np.isneginf(ll), 0., ll)
+            lp += betas * tempered
+            return lp, ll
+        log_like = np.full(len(coords), -np.inf)
+        if valid.any():
+            ll = self._vector_values(
+                self.logl(coords[valid], *self.loglargs, **self.loglkwargs),
+                np.count_nonzero(valid))
+            beta = betas[valid]
+            # Only beta=0, ll=-inf is removable. NaN and +inf still propagate
+            # to compute_log_prob's validation, including at beta zero.
+            tempered = np.where((beta == 0) & np.isneginf(ll), 0., ll)
+            lp[valid] += beta * tempered
+            log_like[valid] = ll
+        return lp, log_like
+
+    def _vector_values(self, values, npoints, allow_scalar=False):
         # A callback may return coordinate views or reuse one scratch array.
         # State probabilities must own their storage before another call.
         values = np.array(values, dtype=float, copy=True)
         if values.ndim == 0:
+            if allow_scalar:
+                return values.item()
             return np.full(npoints, values.item())
         if values.shape != (npoints,):
-            raise ValueError("Vectorized probability function must return one value per walker")
+            raise ValueError("Vectorised probability function must return one value per walker")
         return values

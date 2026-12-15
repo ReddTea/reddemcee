@@ -161,3 +161,40 @@ def test_hdf_repeated_reads_close_file_handles(tmp_path):
         backend.get_chain()
         backend.get_last_sample()
     assert h5py.h5f.get_obj_count(types=h5py.h5f.OBJ_FILE) == before
+
+
+@pytest.mark.parametrize("blobs", [False, True])
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_hdf_growth_and_step_validate_inside_one_file_open(tmp_path, monkeypatch, blobs, compression):
+    backend = PTHDFBackend(tmp_path / "chain.h5", dtype=np.float32,
+                           compression=compression)
+    backend.reset(2, 4, 2)
+    child = backend[0]
+    state = State(np.ones((4, 2)), log_prob=np.full(4, -1.),
+                  log_like=np.full(4, -2.),
+                  blobs=np.ones((4, 2)) if blobs else None)
+    modes = []
+    original_open = child.open
+
+    def counted_open(mode="r"):
+        modes.append(mode)
+        return original_open(mode)
+
+    monkeypatch.setattr(child, "open", counted_open)
+    child.grow(2, state.blobs)
+    assert modes == ["a"]
+    modes.clear()
+    child.save_step(state, np.ones(4, dtype=bool))
+    assert modes == ["a"]
+    modes.clear()
+    with pytest.raises(ValueError, match="invalid acceptance size"):
+        child.save_step(state, np.ones(3, dtype=bool))
+    assert modes == ["a"]
+    assert child.iteration == 1
+    np.testing.assert_array_equal(child.accepted, 1.)
+    np.testing.assert_array_equal(child.get_chain()[0], state.coords)
+    if blobs:
+        np.testing.assert_array_equal(child.get_blobs()[0], state.blobs)
+    with child.open() as f:
+        assert f[child.name]["chain"].dtype == np.float32
+        assert f[child.name]["chain"].compression == compression

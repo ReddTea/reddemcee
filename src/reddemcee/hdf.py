@@ -186,10 +186,9 @@ class HDFBackend_plus(Backend_plus):
                 dtype for the blobs array.
 
         """
-        self._check_blobs(blobs)
-
         with self.open("a") as f:
             g = f[self.name]
+            self._check_blobs(blobs, g.attrs["has_blobs"], g.attrs["iteration"])
             ntot = g.attrs["iteration"] + ngrow
             g["chain"].resize(ntot, axis=0)
             g["log_like"].resize(ntot, axis=0)
@@ -226,11 +225,12 @@ class HDFBackend_plus(Backend_plus):
                 or not the proposal for each walker was accepted.
 
         """
-        self._check(state, accepted)
-
         with self.open("a") as f:
             g = f[self.name]
             iteration = g.attrs["iteration"]
+            self._check(state, accepted,
+                        shape=(g.attrs["nwalkers"], g.attrs["ndim"]),
+                        has_blobs=g.attrs["has_blobs"], iteration=iteration)
 
             g["chain"][iteration, :, :] = state.coords
             g["log_like"][iteration, :] = state.log_like

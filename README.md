@@ -73,6 +73,12 @@ sampler.run_mcmc(p0, nsweeps, nsteps)  # starting coords, nsweeps, nsteps
 ```
 
 # Configuring the Sampler
+
+For inexpensive vectorised likelihoods, add `vectorise=True`,
+`batch_temperatures=True`, and optionally `jit=True` after installing
+`pip install -e '.[fast]'`. The default sampling path remains unchanged.
+See the [performance guide](docs/user-guide/performance.md) for supported moves,
+seed behaviour, compilation warmup and reproducible benchmarks.
 When setting up `PTSampler`, you can use the arguments:
 
 | Arg         | Type    | Description |
