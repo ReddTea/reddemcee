@@ -68,6 +68,16 @@ def _temperature_swaps(coords, log_prob, log_like, betas, log_uniform,
     return counts, distances
 
 
+def _reweight(log_prob, log_like, dbetas):
+    """Update the packed posterior without a temporary array per temperature."""
+    for t in range(1, len(dbetas)):
+        # In particular, beta=0 permits -inf likelihoods. Never multiply
+        # those by a zero increment when the hot endpoint is unchanged.
+        if dbetas[t] != 0.:
+            for walker in range(log_prob.shape[1]):
+                log_prob[t, walker] += log_like[t, walker] * dbetas[t]
+
+
 @lru_cache(maxsize=1)
 def get_batch_kernels():
     try:
@@ -77,4 +87,5 @@ def get_batch_kernels():
     # No fastmath: preserve IEEE handling of NaN, infinities and beta zero.
     return (njit(cache=True)(_stretch_proposals),
             njit(cache=True)(_accept_proposals),
-            njit(cache=True, error_model='numpy')(_temperature_swaps))
+            njit(cache=True, error_model='numpy')(_temperature_swaps),
+            njit(cache=True)(_reweight))

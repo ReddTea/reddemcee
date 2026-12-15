@@ -57,6 +57,30 @@ def test_single_temperature_without_adaptation_can_resume(store):
     assert sampler.backend[0].iteration == (12 if store else 0)
 
 
+@pytest.mark.parametrize("mode", ["NONE", "SAR", "SMD"])
+@pytest.mark.parametrize("nsteps", [1, 3])
+def test_ordinary_stretch_deferred_endpoint_matches_custom_backend(mode, nsteps):
+    from reddemcee.backend import PTBackend
+
+    class ReferenceBackend(PTBackend):
+        def save_step(self, states, ts_accepted, smd=None):
+            assert all(child.iteration == (self.iteration+1)*nsteps for child in self)
+            super().save_step(states, ts_accepted, smd)
+
+    results = []
+    for backend in (ReferenceBackend(), PTBackend()):
+        np.random.seed(11)
+        sampler = PTSampler(9, 2, log_like, log_prior, betas=[1., .4, .1, 0.],
+                            backend=backend, adapt_mode=mode, smd_history=True)
+        sampler.run_mcmc(np.random.randn(4, 9, 2), 5, nsteps, thin_by=3)
+        sampler.run_mcmc(None, 2, nsteps, thin_by=2)
+        results.append((sampler.get_chain(), sampler.get_log_prob(), sampler.get_log_like(),
+                        sampler.get_betas(), sampler.get_smd(), sampler.get_tsw(),
+                        backend.accepted, backend.ts_accepted))
+    for expected, actual in zip(*results):
+        np.testing.assert_array_equal(actual, expected)
+
+
 def test_stepping_stone_evidence_honors_retained_sample_thinning():
     sampler = PTSampler(12, 2, log_like, log_prior, betas=[1, 0.1, 0],
                         adapt_mode="NONE")

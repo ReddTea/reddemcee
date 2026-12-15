@@ -51,3 +51,5 @@ tests/*
 !tests/benchmark_sampling.py
 !tests/benchmark_storage.py
 !tests/test_batched_temperatures.py
+!tests/test_acceleration.py
+build/

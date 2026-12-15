@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from reddemcee import PTSampler
+from reddemcee.backend import PTBackend
 from reddemcee.moves import DifferentialEvolutionMove, PTMove, StretchMove
 from reddemcee.state import PTState, State
 
@@ -164,6 +165,132 @@ def test_packed_sweeps_honour_replaced_child_arrays_between_yields(compiled):
     next(samples)
     with pytest.raises(StopIteration):
         next(samples)
+
+
+def test_packed_state_roundtrip_preserves_edits_and_detaches_history():
+    import pickle
+    np.random.seed(71)
+    sampler = make_sampler()
+    samples = sampler.sample(np.random.randn(4, 11, 2), 3)
+    state = next(samples)
+    first = sampler.get_chain()
+    next(samples)
+    restored = pickle.loads(pickle.dumps(state))
+    restored[0].coords[0, 0] = 123.
+    coords, prob, like = restored._pack()
+    assert coords[0, 0, 0] == 123.
+    assert np.shares_memory(restored[0].log_like, like)
+    assert np.shares_memory(restored[0].log_prob, prob)
+    assert not np.shares_memory(state[0].coords, coords)
+    np.testing.assert_array_equal(sampler.get_chain()[:, :1], first)
+
+
+@pytest.mark.parametrize('nsteps', [1, 3])
+def test_single_endpoint_write_matches_two_writes_across_mode_changes(compiled, nsteps):
+    class ReferenceBackend(PTBackend):
+        # Custom backends must retain the original pre-swap and overwrite API.
+        def save_step(self, states, ts_accepted, smd=None):
+            assert all(b.iteration == (self.iteration + 1)*nsteps for b in self)
+            super().save_step(states, ts_accepted, smd)
+
+    histories = []
+    for backend in (ReferenceBackend(), PTBackend()):
+        np.random.seed(42)
+        sampler = make_sampler(compiled, backend=backend, adapt_nu=10)
+        samples = sampler.sample(np.random.randn(4, 11, 2), 6, nsteps, thin_by=2)
+        for mode in ('SAR', 'ETL', 'NONE', 'SMD', 'GAO', 'SAR'):
+            sampler.select_adjustment(mode)
+            next(samples)
+        histories.append([sampler.get_chain(), sampler.get_log_like(), sampler.get_log_prob(),
+                          sampler.get_betas(), sampler.get_tsw(), sampler.get_smd(),
+                          backend.accepted, backend.ts_accepted])
+    for reference, actual in zip(*histories):
+        np.testing.assert_array_equal(actual, reference)
+
+
+def test_mixed_beta_constant_rejection_skips_likelihood():
+    def likelihood(x):
+        raise AssertionError('rejected points should not reach the likelihood')
+
+    sampler = PTSampler(8, 2, likelihood, lambda x: -np.inf, betas=[1., 0.],
+                        vectorise=True, batch_temperatures=True)
+    prob, like, _ = sampler.compute_log_prob(np.zeros((4, 2)), np.array([1., 1., 0., 0.]))
+    np.testing.assert_array_equal(prob, np.full(4, -np.inf))
+    np.testing.assert_array_equal(like, prob)
+    assert not np.shares_memory(prob, like)
+
+
+@pytest.mark.parametrize('mode', ['SGG', 'GAO', 'ETL', '5'])
+@pytest.mark.parametrize('walkers', [33, 256, 1001])
+def test_adaptation_window_matches_storage_after_rollover_and_resume(mode, walkers):
+    class ReferenceBackend(PTBackend):
+        """Use the generic two-write path, reading recent history every sweep."""
+
+    results = []
+    for backend in (ReferenceBackend(dtype=np.float32), PTBackend(dtype=np.float32)):
+        np.random.seed(27)
+        sampler = PTSampler(walkers, 2, log_like, log_prior, betas=[1., .5, .1, .02],
+                            vectorise=True, batch_temperatures=True, backend=backend,
+                            adapt_mode=mode, adapt_nu=1000)
+        sampler.run_mcmc(np.random.randn(4, walkers, 2), 1 + 1000//walkers, thin_by=2)
+        sampler.run_mcmc(None, 4, nsteps=3, thin_by=2)
+        results.append((sampler.get_betas(), sampler.get_chain(), sampler.get_log_prob(),
+                        sampler.get_log_like(), sampler.get_tsw(), backend.accepted))
+    for expected, actual in zip(*results):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_hdf_history_reads_only_on_resume_and_writes_final_endpoints_once(tmp_path, monkeypatch):
+    pytest.importorskip('h5py')
+    from reddemcee.hdf import PTHDFBackend
+
+    path = tmp_path / 'history.h5'
+    np.random.seed(88)
+    sampler = make_sampler(backend=PTHDFBackend(path), adapt_mode='ETL', adapt_nu=100)
+    sampler.run_mcmc(np.random.randn(4, 11, 2), 3)
+    backend = PTHDFBackend(path)
+    sampler = make_sampler(backend=backend, adapt_mode='ETL', adapt_nu=100)
+    reads = []
+    get_likes = sampler.get_log_like
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        return get_likes(**kwargs)
+
+    def overwrite(*args):
+        pytest.fail('sweep endpoint was written twice')
+
+    monkeypatch.setattr(sampler, 'get_log_like', read)
+    for child in backend:
+        monkeypatch.setattr(child, 'swap_step', overwrite)
+    sampler.run_mcmc(None, 5, nsteps=2, thin_by=2)
+    assert len(reads) == 1
+    stored = PTHDFBackend(path, read_only=True)
+    assert stored.get_chain().shape == (4, 13, 11, 2)
+    np.testing.assert_allclose(stored.get_log_like(), log_like(stored.get_chain()))
+    np.testing.assert_array_equal(stored.get_betas()[:, -1], sampler.betas)
+
+
+def test_compiled_reweight_preserves_hot_zero_support_and_exact_ladder():
+    pytest.importorskip('numba')
+    from reddemcee._compiled import get_batch_kernels
+    rng = np.random.RandomState(29)
+    parts = []
+    for beta in (1., .5, .1, 0.):
+        coords = rng.normal(size=(17, 3))
+        ll = log_like(coords)
+        prob = log_prior(coords) + beta*ll
+        if beta == 0:
+            ll[::2] = -np.inf
+        parts.append(State(coords, log_prob=prob, log_like=ll, beta=beta))
+    actual, expected = PTState(parts, copy=True), PTState(parts, copy=True)
+    move = PTMove()
+    for adjustment in (np.zeros(2), np.array([.03, -.05]), np.array([.01, .02])):
+        move.adapt(actual, adjustment, kernel=get_batch_kernels()[3])
+        move.adapt(expected, adjustment)
+        np.testing.assert_array_equal(actual.betas, expected.betas)
+        for part, reference in zip(actual, expected):
+            np.testing.assert_array_equal(part.log_prob, reference.log_prob)
 
 
 def test_batched_hard_likelihood_support_keeps_prior_only_hot_chain(compiled):

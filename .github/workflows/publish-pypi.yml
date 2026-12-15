@@ -33,9 +33,19 @@ jobs:
               raise SystemExit(f"Release tag {tag!r} must match package version v{version}.")
           PY
       - name: Install build tools
-        run: python -m pip install build twine
+        run: python -m pip install build twine auditwheel patchelf
       - name: Build wheel and source distribution
-        run: python -m build
+        run: |
+          python -m build --outdir "$RUNNER_TEMP/raw"
+          mkdir -p dist
+          cp "$RUNNER_TEMP"/raw/*.tar.gz dist/
+          auditwheel repair "$RUNNER_TEMP"/raw/*.whl -w dist/
+      - name: Verify the installed native wheel
+        run: |
+          python -m pip install dist/*.whl pytest h5py
+          python -c "from reddemcee import _ckernels; print(_ckernels.__file__)"
+          cp tests/test_acceleration.py "$RUNNER_TEMP/"
+          python -m pytest -q "$RUNNER_TEMP/test_acceleration.py"
       - name: Check distributions
         run: python -m twine check --strict dist/*
       - name: Store distributions

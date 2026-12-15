@@ -25,6 +25,15 @@ from scipy.special import expit, logsumexp
 
 from .utils import _obm_univariate, _spe_univariate
 
+try:
+    from . import _ckernels as _ck
+except ImportError:
+    _ck = None
+
+_SCIPY_LOGSUMEXP = logsumexp
+_SCIPY_BRENTQ = brentq
+_SCIPY_EXPIT = expit
+
 
 __all__ = ["get_ti_corrected", "get_bar", "get_mbar"]
 
@@ -134,6 +143,16 @@ def get_ti_corrected(B, L, ba=None, bb=None, fixed_ladder=True,
 
 
 def _bar_pairs(beta, L, tol, maxiter):
+    if (_ck is not None and brentq is _SCIPY_BRENTQ and expit is _SCIPY_EXPIT):
+        ratios, inf_sum, overlaps, residuals, iterations = _ck.bar_pairs(
+            np.ascontiguousarray(beta, dtype=np.float64),
+            np.ascontiguousarray(L, dtype=np.float64),
+            float(tol),
+            int(maxiter),
+            1,
+        )
+        return ratios, inf_sum, overlaps, residuals.tolist(), iterations.tolist()
+
     ratios, influences, overlaps, residuals, iterations = [], [], [], [], []
     for k, delta in enumerate(np.diff(beta)):
         a, b = delta * L[k], delta * L[k + 1]
@@ -152,14 +171,14 @@ def _bar_pairs(beta, L, tol, maxiter):
             raise RuntimeError("BAR failed to converge on adjacent interval {}".format(k))
         p, q = expit(a - value), expit(value - b)
         # expit(x)*expit(-x) remains accurate when expit(x) rounds to 1.
-        derivative = float(np.mean(expit(a - value) * expit(value - a)) +
-                           np.mean(expit(value - b) * expit(b - value)))
+        derivative = float(np.mean(p * expit(value - a)) +
+                           np.mean(q * expit(b - value)))
         if derivative <= np.finfo(float).tiny:
             raise ValueError("BAR has no observed overlap on interval {}; the evidence ratio is unidentified".format(k))
         ratios.append(value + center)
         influences.append((p.mean(axis=1) - q.mean(axis=1)) / derivative)
         overlaps.append(float(p.mean() + q.mean()))
-        residuals.append(abs(score(value)))
+        residuals.append(abs(float(p.mean() - q.mean())))
         iterations.append(fit.iterations)
     return (np.array(ratios), np.sum(influences, axis=0),
             np.array(overlaps), residuals, iterations)
@@ -273,27 +292,33 @@ def get_mbar(B, L, ba=None, bb=None, fixed_ladder=True, mode="obm",
     ratios, _, _, _, _ = _bar_pairs(beta, centered, tol, maxiter)
     initial = -np.cumsum(ratios)
     # Flatten time first so scores can be aggregated into synchronous sweeps.
-    values = centered.transpose(1, 0, 2).reshape(-1)
+    values = np.ascontiguousarray(centered.transpose(1, 0, 2).reshape(-1), dtype=np.float64)
+    beta_c = np.ascontiguousarray(beta, dtype=np.float64)
+    use_c_mbar = (_ck is not None and logsumexp is _SCIPY_LOGSUMEXP)
     chunk_size = 20000
     cached = {}
 
     def evaluate(x):
         if "x" in cached and np.array_equal(x, cached["x"]):
             return cached["score"], cached["hessian"]
-        f = np.concatenate(([0.0], x))
-        psum = np.zeros(k)
-        cross = np.zeros((k, k))
-        for start in range(0, values.size, chunk_size):
-            logits = values[start:start + chunk_size, None] * beta[None, :] + f
-            p = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
-            psum += p.sum(axis=0)
-            cross += p.T @ p
+        f = np.concatenate(([0.0], np.asarray(x, dtype=np.float64)))
+        if use_c_mbar:
+            psum, cross = _ck.mbar_eval(values, beta_c, f, k, t, w, 0, 1)
+        else:
+            psum = np.zeros(k)
+            cross = np.zeros((k, k))
+            for start in range(0, values.size, chunk_size):
+                logits = values[start:start + chunk_size, None] * beta[None, :] + f
+                p = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
+                psum += p.sum(axis=0)
+                cross += p.T @ p
         score = psum / n - 1
         hessian = (np.diag(psum) - cross) / n
         if not np.all(np.isfinite(score)) or not np.all(np.isfinite(hessian)):
             raise RuntimeError("MBAR failed to converge: nonfinite score or Hessian")
         cached.update(x=np.array(x, copy=True), score=score[1:],
-                      full_score=score, hessian=hessian[1:, 1:])
+                      full_score=score, hessian=hessian[1:, 1:],
+                      psum=psum, cross=cross)
         return score[1:], hessian[1:, 1:]
 
     fit = root(lambda x: evaluate(x)[0], initial,
@@ -306,16 +331,20 @@ def get_mbar(B, L, ba=None, bb=None, fixed_ladder=True, mode="obm",
     # MINPACK may report lack of progress at an already converged root.
     if not np.all(np.isfinite(fit.x)) or residual > max(10 * tol, 1e-8):
         raise RuntimeError("MBAR failed to converge: residual {:.3g}; {}".format(residual, fit.message))
-    f = np.concatenate(([0.0], fit.x))
-    score_series = np.zeros((t, k))
-    psum, cross = np.zeros(k), np.zeros((k, k))
-    for start in range(0, values.size, chunk_size):
-        stop = min(start + chunk_size, values.size)
-        logits = values[start:stop, None] * beta[None, :] + f
-        p = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
-        psum += p.sum(axis=0)
-        cross += p.T @ p
-        np.add.at(score_series, np.arange(start, stop) // (k * w), p)
+    f = np.concatenate(([0.0], np.asarray(fit.x, dtype=np.float64)))
+    if use_c_mbar:
+        psum, cross = cached["psum"], cached["cross"]
+        score_series = _ck.mbar_eval(values, beta_c, f, k, t, w, 2, 1)
+    else:
+        score_series = np.zeros((t, k))
+        psum, cross = np.zeros(k), np.zeros((k, k))
+        for start in range(0, values.size, chunk_size):
+            stop = min(start + chunk_size, values.size)
+            logits = values[start:stop, None] * beta[None, :] + f
+            p = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
+            psum += p.sum(axis=0)
+            cross += p.T @ p
+            np.add.at(score_series, np.arange(start, stop) // (k * w), p)
     score_series -= w
     overlap = cross / n
     # At the fitted root this is a symmetric stochastic overlap matrix.

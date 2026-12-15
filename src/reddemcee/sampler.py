@@ -10,6 +10,7 @@
 
 
 from itertools import repeat
+from contextlib import ExitStack
 from collections import namedtuple, deque
 from collections.abc import Iterable
 
@@ -17,6 +18,7 @@ from typing import Dict, List, Optional, Union
 
 from .state import PTState
 from .moves import StretchMove, PTMove
+from . import moves as _moves_module
 from .backend import PTBackend
 from .wrapper import PTWrapper
 from .utils import set_temp_ladder, trapezoid
@@ -27,12 +29,35 @@ from emcee import autocorr
 
 
 class LadderAdaptation(object):
+    def _adapt_rates(self, state, move, native):
+        """Use native rate updates only for the unmodified, packed float64 path."""
+        if (native is None or self.ntemps < 3 or type(self) is not PTSampler
+                or type(move) is not PTMove or 'adapt' in vars(move)
+                or 'calc_dss' in vars(self) or 'calc_decay' in vars(self)):
+            return False
+        if self.adjustment_fn == self.calc_adjust_SAR:
+            rates = self.ts_accepted
+        elif self.adjustment_fn == self.calc_adjust_SMD:
+            rates = self.smd
+        else:
+            return False
+        betas = state.betas
+        _, prob, like = state._pack()
+        if not _moves_module._native_arrays(rates, betas, prob, like):
+            return False
+        factors = native.rate_adjustment(rates, self.calc_decay() / self.config_adaptation_rate)
+        if factors is not None:
+            np.exp(factors, out=factors)
+            native.reweight(betas, factors, prob, like)
+            state.betas = betas
+        return True
+
     def calc_decay(self):
         return self.config_adaptation_halflife / (self._adaptation_iteration + self.config_adaptation_halflife)
 
     def _get_recent_log_like(self):
         if self._log_like_window is not None:
-            logls = np.array(self._log_like_window)
+            logls = np.asarray(self._log_like_window)
             logls = logls.reshape(self.ntemps, -1)[:, -1000:]
         else:
             nrecent = (1000 + self.nwalkers - 1) // self.nwalkers
@@ -42,10 +67,26 @@ class LadderAdaptation(object):
             raise ValueError("Likelihood-based ladder adaptation requires finite log likelihoods; use SAR or NONE when the likelihood has zero-support regions")
         return logls
 
+    def _start_likelihood_window(self, rows):
+        """Seed the batched adaptation window once, including on resume."""
+        if rows > 0:
+            iteration = self.backend[0].iteration
+            if iteration:
+                return self.get_log_like(discard=max(0, iteration-rows)).reshape(self.ntemps, -1)
+        return np.empty((self.ntemps, 0), dtype=self.backend.dtype)
+
+    def _append_likelihoods(self, recent, state):
+        # Copy before swaps, rounding to the same precision as the backend.
+        current = state._pack()[2]
+        if self.nwalkers >= 1000:
+            return current[:, -1000:].astype(recent.dtype, copy=True)
+        return np.concatenate((recent[:, self.nwalkers-1000:],
+                               current.astype(recent.dtype, copy=False)), axis=1)
+
     def calc_dss(self):
         kappa = self.calc_decay() / self.config_adaptation_rate
         adjust = self.adjustment_fn()
-        if not np.all(np.isfinite(adjust)):
+        if not np.isfinite(adjust).all():
             raise ValueError("Temperature ladder adaptation returned a non-finite adjustment")
         adjust[np.abs(adjust) < 1e-8] = 0   # Failsafe for very small values
         return kappa * adjust
@@ -74,11 +115,11 @@ class LadderAdaptation(object):
 
     def calc_adjust_SAR(self):
         # Uniform Swap Acceptance Rate
-        return -np.diff(self.ts_accepted)
+        return self.ts_accepted[:-1] - self.ts_accepted[1:]
     
     def calc_adjust_SMD(self):
         # Swap Mean Distance
-        return -np.diff(self.smd)
+        return self.smd[:-1] - self.smd[1:]
     
     def calc_adjust_SGG(self):
         # SGG
@@ -229,6 +270,7 @@ class PTSampler(LadderAdaptation):
         parameter_names: Optional[Union[Dict[str, int], List[str]]] = None,
         batch_temperatures=False,
         jit=False,
+        seed=None,
     ):
         """Initialize the adaptive parallel tempering MCMC ensemble sampler.
 
@@ -260,8 +302,10 @@ class PTSampler(LadderAdaptation):
             batch_temperatures (bool): Batch vectorised evaluations across all
                 temperatures. Requires a single built-in two-split StretchMove.
                 This changes random draw ordering, not the target distribution.
-            jit (bool): Fuse batched proposal/update kernels with optional Numba.
+            jit (bool): Compile batched proposals, swaps and reweighting with Numba.
                 Requires batch_temperatures=True; first use includes compilation.
+            seed (Optional[int]): Seed a private stream for both proposals and
+                swaps. A saved checkpoint takes precedence when resuming.
 
         """
         # Parse Move
@@ -302,9 +346,9 @@ class PTSampler(LadderAdaptation):
 
 
         # Initialize random number generator
-        self._random = np.random.RandomState()
+        self._random = np.random.RandomState(seed)
         # Initialize the Backend
-        self._init_backend(backend)
+        self._init_backend(backend, seed)
 
         # Wrap the log-probability functions
         self.log_prob_fn = PTWrapper(log_like, log_prior, loglargs, loglkwargs, logpargs, logpkwargs)
@@ -338,6 +382,10 @@ class PTSampler(LadderAdaptation):
             State (State): The state of the ensemble at each step.
 
         """
+        yield from self._sample(initial_state, nsweeps, nsteps, tune, thin_by, store, progress)
+
+    def _sample(self, initial_state, nsweeps, nsteps, tune=False, thin_by=1,
+                store=True, progress=False, defer_rng=False):
         self._check_sample_init(nsteps, store, thin_by)
         if self.batch_temperatures and tune:
             raise ValueError("Batched temperatures do not support tune=True")
@@ -346,6 +394,7 @@ class PTSampler(LadderAdaptation):
 
         # Interpret the input as a walker state.
         state = PTState(initial_state, copy=True)
+        state.seeded = self._swap_move.random is not None
 
         # Check and Initialize states
         self._init_states(state)
@@ -355,6 +404,7 @@ class PTSampler(LadderAdaptation):
         # Thin
         thin_by = int(thin_by)
         yield_step = checkpoint_step = thin_by
+        nrecent = (1000 + self.nwalkers - 1) // self.nwalkers
 
         iterations = int(nsweeps * nsteps)
         # Store
@@ -364,7 +414,6 @@ class PTSampler(LadderAdaptation):
             for t in range(self.ntemps):
                 self.backend[t].grow(iterations, state[t].blobs)
         elif self._log_like_window is None:
-            nrecent = (1000 + self.nwalkers - 1) // self.nwalkers
             self._log_like_window = [deque(maxlen=nrecent) for _ in range(self.ntemps)]
             for t, backend in enumerate(self.backend):
                 if backend.iteration > 0:
@@ -379,12 +428,49 @@ class PTSampler(LadderAdaptation):
             from ._compiled import get_batch_kernels
             kernels = get_batch_kernels()
 
+        # Defer the endpoint until after swaps, except for custom hooks that
+        # may inspect intermediate backend state during a sweep.
+        single_write = (store and not tune and type(self) is PTSampler and
+                        all(type(move) is StretchMove for move in self._moves))
+        if single_write and type(self.backend) is not PTBackend:
+            from .hdf import PTHDFBackend
+            single_write = type(self.backend) is PTHDFBackend
+        history_modes = (self.calc_adjust_SGG, self.calc_adjust_GAO, self.calc_adjust_ETL,
+                         self.calc_adjust_5, self.calc_adjust_6, self.calc_adjust_7,
+                         self.calc_adjust_9)
+        recent = None
+        endpoint_accepted = [None] * self.ntemps
+        proposals = nsteps * yield_step
+        first_recent = max(0, nsteps - nrecent) * yield_step
+        # Pool together the independent ensembles at each red-blue split.
+        # Bound the random tape for unusually long sweeps (32 bytes/point).
+        pool_batch = (
+            self.pool is not None and not self.vectorise and not self.params_are_named
+            and self.ntemps > 1 and len(self._moves) == 1 and not tune
+            and type(self._moves[0]) is StretchMove and self._moves[0].nsplits == 2
+            and self._weights[0] == 1. and not any(part.blobs is not None for part in state)
+            and getattr(self.compute_log_prob, '__func__', None) is PTSampler.compute_log_prob
+            and not {'propose', 'get_proposal', 'setup', 'update'} & vars(self._moves[0]).keys()
+            and self.ntemps * self.nwalkers * proposals <= 2**21
+        )
+
+        native = _moves_module._ck if self.batch_temperatures else None
+        workspace = None
+        if (native is not None and kernels is None and type(self.log_prob_fn) is PTWrapper
+                and getattr(self.compute_log_prob, '__func__', None) is PTSampler.compute_log_prob
+                and 'vectorised' not in vars(self.log_prob_fn)):
+            workspace = {}
+        bulk = native is not None and single_write and type(self.backend) is PTBackend
+        defer_rng = (defer_rng and not tune and type(self._random) is np.random.RandomState
+                     and (not store or (bulk and type(self.backend) is PTBackend)))
+
         # Inject the progress bar
         total = None if nsteps is None else iterations * yield_step * self.ntemps
 
-        with tqdm(total=total, disable=not progress) as pbar:
-            i = 0
-            for _ in range(nsweeps):
+        with ExitStack() as stack, tqdm(total=total, disable=not progress) as pbar:
+            if store and hasattr(self.backend, '_write_session'):
+                stack.enter_context(self.backend._write_session())
+            for sweep in range(nsweeps):
                 # SELECT SWAP FROM RANDOM CHOICE
                 swap_move = self._swap_move
                 # Only the final swap diagnostics enter adaptation and history.
@@ -393,20 +479,43 @@ class PTSampler(LadderAdaptation):
                 else:
                     state, self.ts_accepted, self.smd = swap_move.swap(state, compute_smd=False, kernel=kernels[2])
 
-                if self.batch_temperatures:
-                    for step in range(nsteps * yield_step):
-                        state, accepted = self._moves[0].propose_tempered(model, state, kernels)
+                # The caller can switch adaptation modes between yields.
+                if single_write and self.batch_temperatures and self.adjustment_fn in history_modes:
+                    if recent is None:
+                        recent = self._start_likelihood_window(nrecent - nsteps)
+                else:
+                    recent = None
+                defer_endpoint = recent is not None or (single_write and self.adjustment_fn in (
+                    self.calc_adjust_NONE, self.calc_adjust_SAR, self.calc_adjust_SMD))
+                if self.batch_temperatures or pool_batch:
+                    if pool_batch:
+                        pooled = self._moves[0].propose_pool(model, state, proposals)
+                    for step in range(proposals):
+                        if pool_batch:
+                            accepted = next(pooled)
+                        elif workspace is not None:
+                            state, accepted = self._moves[0].propose_tempered(
+                                model, state, workspace=workspace)
+                        else:
+                            state, accepted = self._moves[0].propose_tempered(model, state, kernels)
+                        if progress:
+                            pbar.update(self.ntemps)
                         if (step + 1) % checkpoint_step == 0:
+                            if recent is not None and step >= first_recent:
+                                recent = self._append_likelihoods(recent, state)
+                            if defer_endpoint and step + 1 == proposals:
+                                endpoint_accepted = accepted
+                                continue
+                            if bulk and self.backend._save_batch(native, state, state.betas, accepted):
+                                continue
                             for t in range(self.ntemps):
                                 if store:
                                     self.backend[t].save_step(state[t], accepted[t])
                                 else:
                                     self._log_like_window[t].append(state[t].log_like.copy())
-                        if progress:
-                            pbar.update(self.ntemps)
                 else:
                     for t in range(self.ntemps):
-                        for _ in range(nsteps * yield_step):
+                        for step in range(proposals):
                             # Choose a random move
                             if len(self._moves) == 1 and self._weights[0] == 1.0:
                                 # Preserve the draw used by choice(..., p=[1.0]).
@@ -420,25 +529,19 @@ class PTSampler(LadderAdaptation):
                             state[t], accepted = move.propose(model, state[t])
                             if tune:
                                 state.random_state = self._random.get_state()
-
-                            if tune:
                                 move.tune(state[t], accepted)
 
                             # Save the new step
-                            if (i + 1) % checkpoint_step == 0:
-                                if store:
+                            if (step + 1) % checkpoint_step == 0:
+                                if defer_endpoint and step + 1 == proposals:
+                                    endpoint_accepted[t] = accepted
+                                elif store:
                                     self.backend[t].save_step(state[t], accepted)
                                 else:
                                     self._log_like_window[t].append(state[t].log_like.copy())
 
                             if progress:
                                 pbar.update(1)
-                            i += 1
-
-                # Persist the final proposal RNG state once per sweep. Tuning
-                # retains the per-proposal snapshots expected by custom moves.
-                if not tune:
-                    state.random_state = self._random.get_state()
 
                 # TEMPERATURE SWAP
                 if kernels is None:
@@ -446,25 +549,50 @@ class PTSampler(LadderAdaptation):
                 else:
                     state, self.ts_accepted, self.smd = swap_move.swap(state, kernel=kernels[2])
 
+                # Seeded swaps share the proposal stream, so checkpoint after
+                # the final swap, not just after the final proposal.
+                if (not tune or state.seeded) and (not defer_rng or sweep == nsweeps-1):
+                    state.random_state = self._random.get_state()
+
                 # TEMPERATURE LADDER ADAPTATION
                 self._adaptation_iteration += nsteps
-                state = swap_move.adapt(state, self.calc_dss())
+                if recent is None and kernels is None and self._adapt_rates(state, swap_move, native):
+                    adjustment = None
+                elif recent is None:
+                    adjustment = self.calc_dss()
+                else:
+                    # Adapt using the pre-swap checkpoint. The next sweep
+                    # must see the swapped endpoint, just like stored history.
+                    self._log_like_window = recent
+                    try:
+                        adjustment = self.calc_dss()
+                    finally:
+                        self._log_like_window = None
+                    recent[:, -self.nwalkers:] = state._pack()[2][:, -1000:]
+                if adjustment is None:
+                    pass
+                elif kernels is None:
+                    state = swap_move.adapt(state, adjustment)
+                else:
+                    state = swap_move.adapt(state, adjustment, kernel=kernels[3])
 
                 # SAVE
-                if store:
+                self.betas = state.betas
+                if defer_endpoint:
+                    if not (bulk and self.backend._save_batch(native, state, self.betas, endpoint_accepted)):
+                        for t, backend in enumerate(self.backend):
+                            backend.save_step(state[t], endpoint_accepted[t])
+                    self.backend._save_diagnostics(state, self.ts_accepted, self.smd)
+                elif store:
                     self.backend.save_step(state, self.ts_accepted, self.smd)
                 else:
                     for t in range(self.ntemps):
                         self._log_like_window[t][-1] = state[t].log_like.copy()
 
-                # Overwrite sampler betas, this is for user
-                self.betas = state.betas
                 # Yield the result as an iterator
                 yield state
-                # A caller can replace child arrays between yielded sweeps.
-                # Repack once on the next sweep, rather than retaining stale views.
-                if self.batch_temperatures:
-                    state._packed = None
+                if self.batch_temperatures or pool_batch:
+                    state._check_packed_views()
 
 
     def run_mcmc(self, initial_state, nsweeps=1, nsteps=1, **kwargs):
@@ -495,10 +623,11 @@ class PTSampler(LadderAdaptation):
         #self.ntemps__ = initial_state.shape[0]
 
         results = None
-        for results in self.sample(initial_state,
-                                   nsweeps=nsweeps,
-                                   nsteps=nsteps,
-                                   **kwargs):
+        if type(self) is PTSampler and 'sample' not in vars(self):
+            samples = self._sample(initial_state, nsweeps, nsteps, defer_rng=True, **kwargs)
+        else:
+            samples = self.sample(initial_state, nsweeps=nsweeps, nsteps=nsteps, **kwargs)
+        for results in samples:
             pass
 
         # Store so that the ``initial_state=None`` case will work
@@ -601,8 +730,11 @@ class PTSampler(LadderAdaptation):
         else:
             map_func = self.pool.map if self.pool is not None else map
             # Keep NumPy's beta scalar dtype without allocating per walker.
-            beta_scalar = np.asarray(beta)[()]
-            results = list(map_func(self.log_prob_fn, zip(p, repeat(beta_scalar))))
+            betas = np.asarray(beta)
+            if betas.ndim and betas.shape != (len(p),):
+                raise ValueError("Supply one beta per point in a temperature batch")
+            values_by_point = betas if betas.ndim else repeat(betas[()])
+            results = list(map_func(self.log_prob_fn, zip(p, values_by_point)))
 
             # Most callbacks return two scalars without blobs. Fortran order
             # makes the two output columns contiguous without another copy.
@@ -1019,7 +1151,7 @@ class PTSampler(LadderAdaptation):
             self.log_prob_fn, self.compute_log_prob, map_fn, self._random
         )
 
-    def _init_backend(self, backend):
+    def _init_backend(self, backend, seed=None):
 
         self.backend = PTBackend() if backend is None else backend
         self._previous_state = None
@@ -1028,23 +1160,23 @@ class PTSampler(LadderAdaptation):
             self.backend.reset(self.ntemps, self.nwalkers, self.ndim,
                                smd_hist=self._swap_move.smd_hist, tsw_hist=self._swap_move.tsw_hist)
 
-            rstate = np.random.get_state()
-            self.backend.random_state = rstate  # MARK1
+            self.backend.random_state = (np.random.get_state() if seed is None
+                                         else self._random.get_state())
+
+        seeded = seed is not None
+        if self.backend.iteration > 0:
+            self._previous_state = self.get_last_sample()
+            self.betas = self._previous_state.betas
+            seeded = getattr(self.backend, 'seeded', False)
+            rstate = self._previous_state.random_state
+        elif seeded:
+            rstate = self._random.get_state()
         else:
-            # TODO check previous backend shape?
-
             rstate = self.backend.random_state
-            if rstate is None:
-                rstate = np.random.get_state()
-
-            # Grab the last step so that we can restart
-            it = self.backend.iteration
-            if it > 0:
-                self._previous_state = self.get_last_sample()
-                self.betas = self._previous_state.betas
 
         self._adaptation_iteration = self.backend[0].iteration
-        self._random.set_state(rstate)  # MARK1
+        self._random.set_state(np.random.get_state() if rstate is None else rstate)
+        self._swap_move.random = self._random if seeded else None
 
     def _parameter_names(self, parameter_names):
         self.params_are_named: bool = parameter_names is not None

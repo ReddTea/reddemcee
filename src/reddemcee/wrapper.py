@@ -109,26 +109,50 @@ class PTWrapper(object):
         if betas.shape != (len(coords),):
             raise ValueError("Supply one beta per point in a temperature batch")
         lp = self._vector_values(
-            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords))
-        valid = lp != -np.inf
-        if valid.all():
+            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords),
+            allow_scalar=True)
+        if isinstance(lp, float):
+            if lp == -np.inf:
+                return np.full(len(coords), lp), np.full(len(coords), lp)
+            valid = None
+        else:
+            valid = lp != -np.inf
+        if valid is None or valid.all():
             ll = self._vector_values(
                 self.logl(coords, *self.loglargs, **self.loglkwargs), len(coords))
-            tempered = np.where((betas == 0) & np.isneginf(ll), 0., ll)
-            lp += betas * tempered
-            return lp, ll
+            return lp + betas * np.where((betas == 0) & (ll == -np.inf), 0., ll), ll
+
+        # Reuse integer indices rather than scanning the same boolean mask
+        # for each gather and scatter across the whole temperature ladder.
+        indices = valid.nonzero()[0]
         log_like = np.full(len(coords), -np.inf)
-        if valid.any():
+        if len(indices):
             ll = self._vector_values(
-                self.logl(coords[valid], *self.loglargs, **self.loglkwargs),
-                np.count_nonzero(valid))
-            beta = betas[valid]
+                self.logl(coords.take(indices, axis=0), *self.loglargs, **self.loglkwargs),
+                len(indices))
+            beta = betas[indices]
             # Only beta=0, ll=-inf is removable. NaN and +inf still propagate
             # to compute_log_prob's validation, including at beta zero.
-            tempered = np.where((beta == 0) & np.isneginf(ll), 0., ll)
-            lp[valid] += beta * tempered
-            log_like[valid] = ll
+            tempered = np.where((beta == 0) & (ll == -np.inf), 0., ll)
+            lp[indices] += beta * tempered
+            log_like[indices] = ll
         return lp, log_like
+
+    def _split_values(self, coords, supported, native):
+        """Keep callback inputs 2D; return the prior and compact likelihoods."""
+        if not np.isfinite(coords).all():
+            if np.isinf(coords).any():
+                raise ValueError("At least one parameter value was infinite")
+            raise ValueError("At least one parameter value was NaN")
+        prior = self._vector_values(
+            self.logp(coords, *self.logpargs, **self.logpkwargs), len(coords))
+        count = native.gather_valid(coords, prior, supported)
+        if not count:
+            return prior, np.empty(0)
+        points = coords if count == len(coords) else supported[:count]
+        like = self._vector_values(
+            self.logl(points, *self.loglargs, **self.loglkwargs), count)
+        return prior, like
 
     def _vector_values(self, values, npoints, allow_scalar=False):
         # A callback may return coordinate views or reuse one scratch array.

@@ -59,13 +59,15 @@ def log_prior(x):
 ndim = 2
 ntemps, nwalkers, nsweeps, nsteps = 5, 50, 100, 2
 
-ivar = 1. / np.random.rand(ndim)
-p0 = np.random.randn(10, nwalkers, ndim)
+rng = np.random.default_rng(42)
+ivar = 1. / rng.random(ndim)
+p0 = rng.normal(size=(ntemps, nwalkers, ndim))
 sampler = reddemcee.PTSampler(nwalkers,
                              ndim,
                              log_like,
                              log_prior,
                              ntemps=ntemps,
+                             seed=1234,
                              loglargs=[ivar],
                              )
                              
@@ -74,9 +76,10 @@ sampler.run_mcmc(p0, nsweeps, nsteps)  # starting coords, nsweeps, nsteps
 
 # Configuring the Sampler
 
-For inexpensive vectorised likelihoods, add `vectorise=True`,
-`batch_temperatures=True`, and optionally `jit=True` after installing
-`pip install -e '.[fast]'`. The default sampling path remains unchanged.
+Set `seed=1234` for a private proposal and swap stream. Generate the starting
+points separately as above. For inexpensive vectorised likelihoods, use
+`vectorise=True, batch_temperatures=True`. Native C kernels run automatically
+when available; `jit=True` selects the alternative Numba path.
 See the [performance guide](docs/user-guide/performance.md) for supported moves,
 seed behaviour, compilation warmup and reproducible benchmarks.
 When setting up `PTSampler`, you can use the arguments:
@@ -86,6 +89,7 @@ When setting up `PTSampler`, you can use the arguments:
 | ntemps      | int     | The number of temperatures. If None, determined from betas.|
 | betas       | list    | The inverse temperatures of the parallel chains.           |
 | pool        | Pool    | A pool object for parallel processing.                     |
+| seed        | int     | Optional sampler seed. A populated backend resumes its saved stream. |
 | loglargs    | list    | Positional arguments for the log-likelihood function.      |
 | loglkwargs  | list    | Keyword arguments for the log-likelihood function.         |
 | logpargs    | list    | Positional arguments for the log-prior function.           |

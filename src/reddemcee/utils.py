@@ -201,6 +201,32 @@ def _pchip_integral_series_cut(B, L, cut_low, cut_high):
     """
     from scipy.interpolate import PchipInterpolator
     ntemps, nsweeps = B.shape
+    if nsweeps == 0:
+        return np.zeros(0, dtype=float)
+
+    # Vectorise over sweeps when the temperature ladder is constant.
+    b0 = B[:, 0]
+    if nsweeps == 1 or np.all(B == b0[:, None]):
+        if ntemps >= 2 and np.all(np.diff(b0) > 0):
+            bt, ut = b0, L
+        else:
+            xu, inv = np.unique(b0, return_inverse=True)
+            if xu.size != b0.size:
+                uu = np.empty((xu.size, nsweeps), dtype=float)
+                for k in range(xu.size):
+                    uu[k] = L[inv == k].mean(axis=0)
+                bt, ut = xu, uu
+            else:
+                bt, ut = xu, L[np.argsort(b0)]
+        if bt.size < 2:
+            return np.zeros(nsweeps, dtype=float)
+        a = max(cut_low, bt[0])
+        b = min(cut_high, bt[-1])
+        if a >= b:
+            return np.zeros(nsweeps, dtype=float)
+        f = PchipInterpolator(bt, ut, axis=0, extrapolate=False)
+        return np.asarray(f.integrate(a, b), dtype=float)
+
     z = np.zeros(nsweeps, dtype=float)
 
     for t in range(nsweeps):

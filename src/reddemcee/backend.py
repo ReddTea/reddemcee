@@ -66,6 +66,7 @@ class PTBackend(object):
         self.ndim = int(ndim)
         self.iteration = 0
         self.ts_accepted = np.zeros(self.ntemps-1, dtype=self.dtype)
+        self.seeded = False
 
         self.tsw_history_bool = tsw_hist
         self.smd_history_bool = smd_hist
@@ -105,7 +106,28 @@ class PTBackend(object):
             if backend.blobs is not None:
                 backend.blobs[last] = state.blobs
 
+        self._save_diagnostics(states, ts_accepted, smd)
+
+    def _save_batch(self, native, state, betas, accepted):
+        """Append one packed checkpoint, falling back for custom storage."""
+        index = self.backends[0].iteration
+        rows = []
+        for b in self.backends:
+            if (type(b) is not Backend_plus or b.blobs is not None or
+                    b.iteration != index or 'save_step' in vars(b)):
+                return False
+            rows.append((b.chain, b.log_prob, b.log_like, b.beta_history, b.accepted))
+        coords, prob, like = state._pack()
+        if not native.save_batch(rows, index, coords, prob, like, betas, accepted):
+            return False
+        for b in self.backends:
+            b.iteration = index + 1
+        return True
+
+    def _save_diagnostics(self, states, ts_accepted, smd):
+        """Record a completed sweep whose final chain rows are already saved."""
         self.random_state = states.random_state
+        self.seeded = getattr(states, 'seeded', False)
 
         # Handle PTBackend-specific data
         if self.tsw_history_bool:

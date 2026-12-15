@@ -10,6 +10,7 @@
 
 import numpy as np
 import os
+from contextlib import contextmanager, ExitStack
 try:
     import h5py
 except ImportError:
@@ -19,8 +20,82 @@ from .state import State, PTState
 
 from .backend import Backend_plus
 
+
+class _RowBuffer:
+    """Write consecutive rows to open datasets, retaining at most 64 rows."""
+
+    capacity = 64
+
+    def __init__(self, group, names, counter):
+        self.group = group
+        self.start = self.iteration = int(group.attrs['iteration'])
+        self.counter = counter
+        self.accepted = group[counter][...]
+        self.committed = self.iteration
+        self.committed_accepted = self.accepted.copy()
+        self.datasets = {name: group[name] for name in names}
+        self.rows = {name: np.empty((self.capacity,) + ds.shape[1:], dtype=ds.dtype)
+                     for name, ds in self.datasets.items()}
+
+    def append(self, values, accepted):
+        index = self.iteration - self.start
+        for name, value in values.items():
+            self.rows[name][index] = value
+        self.accepted += accepted
+        self.iteration += 1
+
+    def commit(self):
+        self.committed = self.iteration
+        self.committed_accepted[:] = self.accepted
+
+    def discard_partial_sweep(self):
+        # A callback can fail after only some temperatures have advanced.
+        # Ignore reserved tail rows and keep the last complete RNG checkpoint.
+        if self.iteration != self.committed:
+            self.iteration = self.committed
+            self.accepted[:] = self.committed_accepted
+            if self.start > self.iteration:
+                self.start = self.iteration
+                self.group.attrs['iteration'] = self.iteration
+                self.group[self.counter][:] = self.accepted
+
+    def flush(self):
+        count = self.iteration - self.start
+        if count:
+            for name, ds in self.datasets.items():
+                ds[self.start:self.iteration] = self.rows[name][:count]
+            self.group[self.counter][:] = self.accepted
+            self.group.attrs['iteration'] = self.iteration
+            self.start = self.iteration
+            self.group.file.flush()
+
+
 class HDFBackend_plus(Backend_plus):
     """A backend that stores the chain in an HDF5 file using h5py"""
+    _buffer = None
+
+    @contextmanager
+    def _write_session(self):
+        with self.open('a') as f:
+            g = f[self.name]
+            # Leave arbitrary blob dtypes to h5py's regular conversion path.
+            if g.attrs['has_blobs']:
+                yield
+                return
+            names = ('chain', 'log_like', 'log_prob', 'beta_history')
+            self._buffer = _RowBuffer(g, names, 'accepted')
+            self._buffer.shape = tuple(g['chain'].shape[1:])
+            try:
+                yield
+            finally:
+                try:
+                    self.flush()
+                finally:
+                    self._buffer = None
+
+    def flush(self):
+        if self._buffer is not None:
+            self._buffer.flush()
     
     def __init__(
         self,
@@ -133,6 +208,7 @@ class HDFBackend_plus(Backend_plus):
             return f[self.name].attrs["has_blobs"]
 
     def get_value(self, name, flat=False, thin=1, discard=0):
+        self.flush()
         if not self.initialized:
             raise AttributeError(
                 "You must run the sampler with "
@@ -168,11 +244,15 @@ class HDFBackend_plus(Backend_plus):
 
     @property
     def iteration(self):
+        if self._buffer is not None:
+            return self._buffer.iteration
         with self.open() as f:
             return f[self.name].attrs["iteration"]
 
     @property
     def accepted(self):
+        if self._buffer is not None:
+            return self._buffer.accepted.copy()
         with self.open() as f:
             return f[self.name]["accepted"][...]
         
@@ -225,6 +305,16 @@ class HDFBackend_plus(Backend_plus):
                 or not the proposal for each walker was accepted.
 
         """
+        buf = self._buffer
+        if buf is not None:
+            self._check(state, accepted, shape=buf.shape, has_blobs=False,
+                        iteration=buf.iteration)
+            if buf.iteration - buf.start == buf.capacity:
+                buf.flush()
+            buf.append(dict(chain=state.coords, log_like=state.log_like,
+                            log_prob=state.log_prob, beta_history=state.beta), accepted)
+            return
+
         with self.open("a") as f:
             g = f[self.name]
             iteration = g.attrs["iteration"]
@@ -245,6 +335,14 @@ class HDFBackend_plus(Backend_plus):
 
 
     def swap_step(self, state):
+        buf = self._buffer
+        if buf is not None and buf.iteration > buf.start:
+            last = buf.iteration - buf.start - 1
+            buf.rows['chain'][last] = state.coords
+            buf.rows['log_like'][last] = state.log_like
+            buf.rows['log_prob'][last] = state.log_prob
+            buf.rows['beta_history'][last] = state.beta
+            return
         with self.open("a") as f:
             g = f[self.name]
             last = g.attrs["iteration"] - 1
@@ -260,6 +358,51 @@ class HDFBackend_plus(Backend_plus):
 
 
 class PTHDFBackend(object):
+    _buffer = None
+
+    @contextmanager
+    def _write_session(self):
+        """Keep files open for sampling, including early generator close."""
+        if self._buffer is not None:
+            raise RuntimeError("This HDF backend already has an active writer")
+        with ExitStack() as stack:
+            f = stack.enter_context(self.open('a'))
+            g = f[self.name]
+            for child in self.backends:
+                stack.enter_context(child._write_session())
+            names = [name for name in ('tsw_history', 'smd_history') if name in g]
+            self._buffer = _RowBuffer(g, names, 'ts_accepted')
+            try:
+                yield
+            except BaseException:
+                for child in self.backends:
+                    if child._buffer is not None:
+                        child._buffer.discard_partial_sweep()
+                raise
+            finally:
+                try:
+                    self.flush()
+                finally:
+                    self._buffer = None
+
+    def flush(self):
+        """Make buffered samples and their matching checkpoint visible on disk."""
+        buf = self._buffer
+        if buf is not None:
+            for child in self.backends:
+                child.flush()
+            if buf.iteration > buf.start:
+                self._save_random_state(buf.group, buf.random_state)
+                buf.group.attrs['seeded'] = buf.seeded
+                buf.flush()
+
+    @property
+    def seeded(self):
+        if self._buffer is not None and self._buffer.iteration > self._buffer.start:
+            return self._buffer.seeded
+        with self.open() as f:
+            return bool(f[self.name].attrs.get('seeded', False))
+
     def __init__(
         self,
         filename,
@@ -409,7 +552,26 @@ class PTHDFBackend(object):
         for t, backend in enumerate(self.backends):
             backend.swap_step(states[t])
 
+        self._save_diagnostics(states, ts_accepted, smd)
 
+    def _save_diagnostics(self, states, ts_accepted, smd):
+        """Record a completed sweep whose final chain rows are already saved."""
+        buf = self._buffer
+        if buf is not None:
+            values = {}
+            if 'tsw_history' in buf.rows:
+                values['tsw_history'] = ts_accepted
+            if 'smd_history' in buf.rows:
+                values['smd_history'] = smd
+            buf.append(values, ts_accepted)
+            buf.random_state = states.random_state
+            buf.seeded = getattr(states, 'seeded', False)
+            for child in self.backends:
+                if child._buffer is not None:
+                    child._buffer.commit()
+            if buf.iteration - buf.start == buf.capacity:
+                self.flush()
+            return
         with self.open("a") as f:
             g = f[self.name]
             iteration = g.attrs["iteration"]
@@ -424,6 +586,7 @@ class PTHDFBackend(object):
 
             g["ts_accepted"][:] += ts_accepted
             self._save_random_state(g, states.random_state)
+            g.attrs['seeded'] = getattr(states, 'seeded', False)
             g.attrs["iteration"] = iteration + 1
     
 
@@ -469,6 +632,7 @@ class PTHDFBackend(object):
         
 
     def get_value_over(self, name, flat=False, thin=1, discard=0):
+        self.flush()
         if not self.initialized:
             raise AttributeError(
                 "You must run the sampler with "
@@ -511,6 +675,8 @@ class PTHDFBackend(object):
     
     @property
     def random_state(self):
+        if self._buffer is not None and self._buffer.iteration > self._buffer.start:
+            return self._buffer.random_state
         with self.open() as f:
             elements = [
                 v
@@ -522,6 +688,7 @@ class PTHDFBackend(object):
 
     @random_state.setter
     def random_state(self, state):
+        self.flush()
         with self.open("a") as f:
             self._save_random_state(f[self.name], state)
 
@@ -548,6 +715,8 @@ class PTHDFBackend(object):
         
     @property
     def iteration(self):
+        if self._buffer is not None:
+            return self._buffer.iteration
         with self.open() as f:
             return f[self.name].attrs["iteration"]
         

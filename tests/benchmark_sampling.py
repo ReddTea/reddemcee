@@ -20,6 +20,7 @@ import platform
 from pathlib import Path
 import statistics
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -47,7 +48,19 @@ def logprior_gaussian(theta):
 
 
 def run_case(model, vectorise, sweeps, batch_temperatures=False, jit=False,
-             ntemps=10, nwalkers=100, nsteps=1):
+             ntemps=10, nwalkers=100, nsteps=1, adapt='SAR', hdf=False):
+    if hdf:
+        from reddemcee.hdf import PTHDFBackend
+        with tempfile.TemporaryDirectory() as directory:
+            backend = PTHDFBackend(Path(directory) / 'chain.h5')
+            return _sample(model, vectorise, sweeps, batch_temperatures, jit,
+                           ntemps, nwalkers, nsteps, adapt, backend)
+    return _sample(model, vectorise, sweeps, batch_temperatures, jit,
+                   ntemps, nwalkers, nsteps, adapt, None)
+
+
+def _sample(model, vectorise, sweeps, batch_temperatures, jit,
+            ntemps, nwalkers, nsteps, adapt, backend):
     np.random.seed(1234)
     ndim = 2
     initial = np.random.uniform(-np.pi, np.pi, (ntemps, nwalkers, ndim))
@@ -60,7 +73,7 @@ def run_case(model, vectorise, sweeps, batch_temperatures=False, jit=False,
                         betas=list(np.linspace(1, 0, ntemps)),
                         vectorise=vectorise, smd_history=True,
                         tsw_history=True, batch_temperatures=batch_temperatures,
-                        jit=jit)
+                        jit=jit, adapt_mode=adapt, backend=backend)
     if model == 'egg':
         sampler._swap_move.D_ = np.repeat(2*(2*np.pi)**2, ndim)
     sampler.run_mcmc(initial, nsweeps=sweeps, nsteps=nsteps)
@@ -68,7 +81,7 @@ def run_case(model, vectorise, sweeps, batch_temperatures=False, jit=False,
     digest = hashlib.sha256()
     for values in (sampler.get_chain(), sampler.get_log_prob(),
                    sampler.get_log_like(), sampler.get_betas(),
-                   sampler.backend.tsw_history, sampler.backend.smd_history):
+                   sampler.get_tsw(), sampler.get_smd()):
         digest.update(np.ascontiguousarray(values).tobytes())
     return elapsed, digest.hexdigest()
 
@@ -84,6 +97,9 @@ def main():
     parser.add_argument('--temperatures', type=int, default=10)
     parser.add_argument('--walkers', type=int, default=100)
     parser.add_argument('--steps', type=int, default=1)
+    parser.add_argument('--adapt', choices=['NONE', 'SAR', 'SMD', 'ETL', 'GAO', 'SGG'],
+                        default='SAR')
+    parser.add_argument('--hdf', action='store_true', help='Write to a fresh temporary HDF5 backend')
     args = parser.parse_args()
     if args.sweeps < 1 or args.repeat < 1:
         parser.error('sweeps and repeat must be positive')
@@ -92,12 +108,14 @@ def main():
     result = dict(python=platform.python_version(), numpy=np.__version__,
                   platform=platform.platform(), sweeps=args.sweeps,
                   repeat=args.repeat, temperatures=args.temperatures,
-                  walkers=args.walkers, steps=args.steps, cases={})
+                  walkers=args.walkers, steps=args.steps, adapt=args.adapt,
+                  hdf=args.hdf, cases={})
     previous = json.loads(args.compare.read_text()) if args.compare else None
     if previous is not None and previous['sweeps'] != args.sweeps:
         parser.error('comparison must use the same number of sweeps')
     if previous is not None:
-        for key, default in [('temperatures', 10), ('walkers', 100), ('steps', 1)]:
+        for key, default in [('temperatures', 10), ('walkers', 100), ('steps', 1),
+                             ('adapt', 'SAR'), ('hdf', False)]:
             if previous.get(key, default) != result[key]:
                 parser.error('comparison must use the same ' + key)
     for model in ('gaussian', 'egg'):
@@ -107,7 +125,7 @@ def main():
         for vectorise, batched, jit in modes:
             suffix = '_batched_jit' if jit else '_batched' if batched else '_vectorised' if vectorise else '_scalar'
             name = model + suffix
-            sizes = (args.temperatures, args.walkers, args.steps)
+            sizes = (args.temperatures, args.walkers, args.steps, args.adapt, args.hdf)
             warmup, _ = run_case(model, vectorise, min(10, args.sweeps), batched, jit, *sizes)
             if jit:
                 print(f'{name}: first/warmup run {warmup:.3f} s (not in medians)', flush=True)
@@ -134,7 +152,7 @@ def main():
     if args.profile:
         profiler = cProfile.Profile()
         profiler.runcall(run_case, 'egg', True, args.sweeps, args.fast, args.fast,
-                         args.temperatures, args.walkers, args.steps)
+                         args.temperatures, args.walkers, args.steps, args.adapt, args.hdf)
         profiler.dump_stats(str(args.profile))
 
 

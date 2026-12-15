@@ -52,21 +52,44 @@ class PTState(object):
         self._packed = None
         self.states = [State(coords[t], copy=copy) for t in range(self.ntemps)]
 
+    def __getstate__(self):
+        # Pickling a NumPy view separately from its base loses the alias.
+        # Persist the children only and rebuild the live cache on demand.
+        state = self.__dict__.copy()
+        state['_packed'] = None
+        state.pop('_packed_views', None)
+        return state
+
     def _pack(self):
         """Share contiguous current-ensemble buffers with batched kernels.
 
-        Only a live sweep is packed, never historical chain storage. Each
+        Only the live ensemble is packed, never historical chain storage. Each
         child keeps a non-overlapping view, so swaps and adaptation see the
         same values without repeated packing/unpacking between kernels.
         """
         if self._packed is None:
             names = ('coords', 'log_prob', 'log_like')
-            self._packed = tuple(np.array([getattr(part, name) for part in self])
-                                 for name in names)
+            buffers = tuple(np.array([getattr(part, name) for part in self])
+                            for name in names)
+            if (buffers[0].shape != self.shape or
+                    buffers[1].shape != self.shape[:2] or buffers[2].shape != self.shape[:2]):
+                raise ValueError("Incompatible batched ensemble dimensions")
+            self._packed = buffers
             for t, part in enumerate(self):
                 for name, values in zip(names, self._packed):
                     setattr(part, name, values[t])
+            self._packed_views = [(part.coords, part.log_prob, part.log_like) for part in self]
         return self._packed
+
+    def _check_packed_views(self):
+        # A generator caller may replace arrays between sweeps. In-place edits
+        # already reach the packed buffers; only replacements require a copy.
+        if self._packed is not None:
+            for part, (coords, prob, like) in zip(self, self._packed_views):
+                if part.coords is not coords or part.log_prob is not prob or part.log_like is not like:
+                    self._packed = None
+                    self._packed_views = None
+                    break
 
 
     def __getitem__(self, n):

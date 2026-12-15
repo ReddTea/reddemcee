@@ -1,10 +1,11 @@
 # Faster vectorised sampling
 
 For inexpensive vectorised likelihoods, batch the red–blue updates across
-temperatures and optionally compile the proposal, acceptance and swap kernels:
+temperatures. A source installation builds the optional C extension when a
+compiler is available:
 
 ```sh
-python -m pip install -e '.[fast]'
+python -m pip install -e .
 ```
 
 ```python
@@ -17,24 +18,58 @@ def log_like(x):
 def log_prior(x):
     return -.125 * np.sum(x**2, axis=-1)
 
-np.random.seed(1234)
 ntemps, nwalkers, ndim = 10, 100, 2
-p0 = np.random.normal(size=(ntemps, nwalkers, ndim))
+p0 = np.random.default_rng(42).normal(size=(ntemps, nwalkers, ndim))
 sampler = reddemcee.PTSampler(
     nwalkers, ndim, log_like, log_prior,
     betas=list(np.linspace(1., 0., ntemps)),
     vectorise=True,
     batch_temperatures=True,
-    jit=True,
+    seed=1234,
 )
 sampler.run_mcmc(p0, nsweeps=1000, nsteps=1)
 ```
 
-`batch_temperatures=True` works without Numba when `jit=False`. JIT is an
-optional extra; ordinary imports and sampling do not require it. First use
-compiles or loads cached kernels, so measure warmed runs separately from that
-startup cost. User likelihood and prior functions remain ordinary NumPy
-callbacks; they do not need to be Numba-compatible.
+## Reproducible runs
+
+An integer `seed` gives the built-in proposals and both temperature swaps one
+private NumPy RandomState. It does not seed your initial positions, likelihood,
+prior, or any external worker. For a repeat, construct a fresh sampler with
+the same seed, starting points, deterministic callbacks, configuration and
+software environment. Omitting the seed retains the legacy global swap RNG.
+Switching batching modes changes the draw order.
+
+`run_mcmc(None, ...)` continues the stream. Reopening a populated memory or
+HDF backend restores its saved state and RNG mode, even if a new seed is
+supplied. Use the same sampler settings to continue a run. Legacy unseeded
+files do not capture the global swap RNG. Resetting storage does not rewind
+the sampler or undo adaptation.
+
+## Native kernels and workers
+
+With `jit=False` (default), eligible float64 stretch proposals, acceptance
+and swaps use C when available, otherwise NumPy. Check the build with
+`python -c "from reddemcee import _ckernels; print(_ckernels.__file__)"`.
+The extension also accelerates BAR and MBAR, independently of the sampler.
+For the alternative Numba path, install `python -m pip install -e '.[fast]'`
+and pass `jit=True` with temperature batching. Time JIT warmup separately.
+Callbacks need not be compiled in either mode.
+
+For expensive scalar callbacks, supply a multiprocessing pool with
+`vectorise=False`. One built-in two-split stretch move combines all temperatures
+in two ordered pool maps per proposal step after initialisation. The sampler
+draws the random numbers in serial order before each sweep. Named parameters,
+blobs, tuning, custom moves and sweeps needing more than 64 MiB of random
+draws use the ordinary per-temperature path. Vectorised callbacks bypass pools.
+
+## HDF5 sessions
+
+With `h5py` installed, `PTHDFBackend` keeps files open while sampling and
+buffers up to 64 rows per dataset (blob-bearing chains use direct writes).
+The session drains pending rows on exit. Call `backend.flush()` at a yielded
+sweep to persist a checkpoint before reading from another handle. When
+breaking out of `sample()` early, close the generator, for example with
+`contextlib.closing`. A process crash can lose unflushed rows.
 
 ## What changes
 
@@ -46,8 +81,17 @@ are normal. Prior-rejected points are excluded from likelihood evaluation.
 Walkers choose partners only at their own temperature. The first half of every
 ensemble is updated before proposing the second half. The stretch Hastings
 factor, two temperature swaps per sweep, ladder adaptation, thinning, stored
-sweep endpoints and SMD/TSW diagnostics are retained. Contiguous live-ensemble
-buffers are shared within a sweep; chain history is still saved separately.
+sweep endpoints and SMD/TSW diagnostics are retained. The sampler reuses
+contiguous live-ensemble buffers across sweeps, rebuilding them if you replace
+a child array between yields. Saved history remains separate.
+
+With the built-in memory and HDF backends, ordinary and batched stretch moves
+write each sweep endpoint once for SAR, SMD and fixed ladders (`NONE`) when
+tuning is off. Batched likelihood-based adjustments such as ETL do the same
+by retaining the last 1,000 likelihoods per temperature in memory. Adaptation
+sees the pre-swap checkpoint, then the window and stored chain both use the
+swapped endpoint. Resuming a run reads only the previous rows still needed.
+JIT also updates the tempered log probabilities after ladder changes.
 
 The new schedule changes random-draw ordering. A fixed seed is reproducible
 within a mode and environment, but **does not reproduce the old mode's chain**.
@@ -68,11 +112,15 @@ From the repository root:
 
 ```sh
 python tests/benchmark_sampling.py --fast --sweeps 500 --repeat 5
+python tests/benchmark_sampling.py --fast --adapt ETL --hdf --temperatures 4 --walkers 64 --sweeps 25 --repeat 5
 ```
 
-This times scalar, per-temperature vectorised, batched NumPy and batched JIT
+This times scalar, per-temperature vectorised, batched native/NumPy and batched JIT
 sampling on Gaussian and egg-model workloads. Every timed repeat starts from
 the same seed, and full-history checksums must repeat within each mode. JIT
 warmup is printed separately and is not included in the medians. Use
 `--temperatures`, `--walkers` and `--steps` to investigate other configurations.
+Use `--adapt` to select a ladder adjustment, and `--hdf` with `h5py` installed
+to time disk writes to fresh temporary files. History reads for checksums are
+outside the timer.
 These are throughput comparisons, not cross-library convergence benchmarks.
