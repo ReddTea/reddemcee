@@ -52,4 +52,5 @@ tests/*
 !tests/benchmark_storage.py
 !tests/test_batched_temperatures.py
 !tests/test_acceleration.py
+!tests/test_snooker.py
 build/

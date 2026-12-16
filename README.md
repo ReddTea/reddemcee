@@ -80,6 +80,8 @@ Set `seed=1234` for a private proposal and swap stream. Generate the starting
 points separately as above. For inexpensive vectorised likelihoods, use
 `vectorise=True, batch_temperatures=True`. Native C kernels run automatically
 when available; `jit=True` selects the alternative Numba path.
+For expensive vectorised likelihoods, add `vectorise_workers=4` to evaluate
+chunks in parallel using shared memory. Leave `pool=None` for this mode.
 See the [performance guide](docs/user-guide/performance.md) for supported moves,
 seed behaviour, compilation warmup and reproducible benchmarks.
 When setting up `PTSampler`, you can use the arguments:
@@ -89,6 +91,7 @@ When setting up `PTSampler`, you can use the arguments:
 | ntemps      | int     | The number of temperatures. If None, determined from betas.|
 | betas       | list    | The inverse temperatures of the parallel chains.           |
 | pool        | Pool    | A pool object for parallel processing.                     |
+| vectorise_workers | int | Processes for vectorised likelihoods. The default (1) runs locally. |
 | seed        | int     | Optional sampler seed. A populated backend resumes its saved stream. |
 | loglargs    | list    | Positional arguments for the log-likelihood function.      |
 | loglkwargs  | list    | Keyword arguments for the log-likelihood function.         |

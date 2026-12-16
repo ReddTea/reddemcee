@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from typing import Dict, List, Optional, Union
 
 from .state import PTState
-from .moves import StretchMove, PTMove
+from .moves import StretchMove, PTMove, _TemperedMoves, _BATCH_MOVES
 from . import moves as _moves_module
 from .backend import PTBackend
 from .wrapper import PTWrapper
@@ -316,7 +316,7 @@ class PTSampler(LadderAdaptation):
             betas (Optional[Iterable[float]]): The inverse temperatures of the parallel chains.
             ntemps (Optional[int]): The number of temperatures. If None, determined from betas.
             pool (Optional[Pool]): A pool object for parallel processing.
-            moves (Optional[List[Move]]): A list of moves to use.
+            moves: A move, a list of moves or a list of (move, weight) pairs.
             loglargs (Optional[tuple]): Positional arguments for the log-likelihood function.
             loglkwargs (Optional[dict]): Keyword arguments for the log-likelihood function.
             logpargs (Optional[tuple]): Positional arguments for the log-prior function.
@@ -334,7 +334,8 @@ class PTSampler(LadderAdaptation):
             adapt_mode (Optional[int]): Adaptation mode.
             parameter_names (Optional[Union[Dict[str, int], List[str]]]): Parameter names.
             batch_temperatures (bool): Batch vectorised evaluations across all
-                temperatures. Requires a single built-in two-split StretchMove.
+                temperatures. Supports built-in two-split Stretch, DE and DE-snooker moves
+                individually or in weighted mixtures.
                 This changes random draw ordering, not the target distribution.
             jit (bool): Compile batched proposals, swaps and reweighting with Numba.
                 Requires batch_temperatures=True; first use includes compilation.
@@ -352,8 +353,7 @@ class PTSampler(LadderAdaptation):
         if self.batch_temperatures:
             if not vectorise:
                 raise ValueError("batch_temperatures=True requires vectorise=True")
-            if len(self._moves) != 1 or type(self._moves[0]) is not StretchMove or self._moves[0].nsplits != 2:
-                raise ValueError("Batched temperatures require a single built-in two-split StretchMove")
+            _TemperedMoves.validate(self._moves)
         if self.jit:
             if not self.batch_temperatures:
                 raise ValueError("jit=True requires batch_temperatures=True")
@@ -443,6 +443,8 @@ class PTSampler(LadderAdaptation):
         self._check_sample_init(nsteps, store, thin_by)
         if self.batch_temperatures and tune:
             raise ValueError("Batched temperatures do not support tune=True")
+        if self.batch_temperatures:
+            batch = _TemperedMoves(self._moves, self._weights, (self.ntemps, self.nwalkers, self.ndim))
         # modify swap move in case of smd
         #self._swap_move.D_ = self.D_
 
@@ -485,7 +487,7 @@ class PTSampler(LadderAdaptation):
         # Defer the endpoint until after swaps, except for custom hooks that
         # may inspect intermediate backend state during a sweep.
         single_write = (store and not tune and type(self) is PTSampler and
-                        all(type(move) is StretchMove for move in self._moves))
+                        all(type(move) in _BATCH_MOVES for move in self._moves))
         if single_write and type(self.backend) is not PTBackend:
             from .hdf import PTHDFBackend
             single_write = type(self.backend) is PTHDFBackend
@@ -551,11 +553,8 @@ class PTSampler(LadderAdaptation):
                     for step in range(proposals):
                         if pool_batch:
                             accepted = next(pooled)
-                        elif workspace is not None:
-                            state, accepted = self._moves[0].propose_tempered(
-                                model, state, workspace=workspace)
                         else:
-                            state, accepted = self._moves[0].propose_tempered(model, state, kernels)
+                            state, accepted = batch.propose(model, state, kernels, workspace)
                         if progress:
                             pbar.update(self.ntemps)
                         if (step + 1) % checkpoint_step == 0:
@@ -1136,18 +1135,24 @@ class PTSampler(LadderAdaptation):
             self._weights = [1.0]
         elif isinstance(moves, Iterable):
             # Check if moves is a sequence of (move, weight) tuples
-            first_elem = next(iter(moves))
+            moves = list(moves)
+            if not moves:
+                raise ValueError("Provide at least one move")
+            first_elem = moves[0]
             if isinstance(first_elem, tuple) and len(first_elem) == 2:
                 self._moves, self._weights = zip(*moves)
             else:
-                self._moves = list(moves)
+                self._moves = moves
                 self._weights = np.ones(len(self._moves))
         else:
             self._moves = [moves]
             self._weights = [1.0]
 
         self._weights = np.array(self._weights, dtype=float)
-        self._weights /= np.sum(self._weights)
+        total = np.sum(self._weights)
+        if not np.isfinite(total) or total <= 0. or np.any(self._weights < 0.):
+            raise ValueError("Move weights must be finite, non-negative and sum to a positive value")
+        self._weights /= total
 
         # Parse the APT move schedule
         self._swap_move = PTMove()

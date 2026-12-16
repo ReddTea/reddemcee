@@ -225,16 +225,32 @@ static int split_ok(PyArrayObject *idx, npy_intp nt, npy_intp nw) {
     return 1;
 }
 
+/* Mixtures write directly into the selected temperature rows of one batch. */
+static int rows_ok(PyArrayObject *rows, npy_intp nt) {
+    if (!array_ok(rows, 1, NPY_INTP, 0)) return 0;
+    const npy_intp *idx = PyArray_DATA(rows);
+    for (npy_intp i = 0; i < PyArray_SIZE(rows); i++)
+        if (idx[i] < 0 || idx[i] >= nt || (i && idx[i] <= idx[i-1])) return 0;
+    return 1;
+}
+
+static int proposal_buffers_ok(PyArrayObject *q, PyArrayObject *f,
+                               npy_intp nt, npy_intp ns, npy_intp nd) {
+    return f && array_ok(q, 3, NPY_DOUBLE, 1) && array_ok(f, 2, NPY_DOUBLE, 1) &&
+           PyArray_DIM(q,0) == nt && PyArray_DIM(q,1) == ns && PyArray_DIM(q,2) == nd &&
+           PyArray_DIM(f,0) == nt && PyArray_DIM(f,1) == ns;
+}
+
 /* One implementation for an ordinary stretch split (nt=1) and a whole
  * ladder. Draw every scale first, then every partner, in RandomState order. */
 static PyObject *stretch(PyObject *self, PyObject *args) {
     PyArrayObject *coords, *active, *comp;
-    PyArrayObject *q = NULL, *f = NULL;
+    PyArrayObject *q = NULL, *f = NULL, *rows = NULL;
     PyObject *cap;
     double a;
-    if (!PyArg_ParseTuple(args, "O!O!O!dO|O!O!", &PyArray_Type, &coords,
+    if (!PyArg_ParseTuple(args, "O!O!O!dO|O!O!O!", &PyArray_Type, &coords,
                           &PyArray_Type, &active, &PyArray_Type, &comp, &a, &cap,
-                          &PyArray_Type, &q, &PyArray_Type, &f)) return NULL;
+                          &PyArray_Type, &q, &PyArray_Type, &f, &PyArray_Type, &rows)) return NULL;
     bitgen_t *bg = extract_bitgen(cap);
     if (!bg) return NULL;
     if (!array_ok(coords, 3, NPY_DOUBLE, 0) || !isfinite(a) || a <= 0.) {
@@ -250,9 +266,7 @@ static PyObject *stretch(PyObject *self, PyObject *args) {
     npy_intp ns = PyArray_DIM(active, 1);
     npy_intp dims[] = {nt, ns, nd};
     if (q) {
-        if (!f || !array_ok(q, 3, NPY_DOUBLE, 1) || !array_ok(f, 2, NPY_DOUBLE, 1) ||
-            PyArray_DIM(q,0) != nt || PyArray_DIM(q,1) != ns || PyArray_DIM(q,2) != nd ||
-            PyArray_DIM(f,0) != nt || PyArray_DIM(f,1) != ns) {
+        if (!proposal_buffers_ok(q, f, nt, ns, nd) || (rows && !rows_ok(rows, nt))) {
             PyErr_SetString(PyExc_ValueError, "Invalid stretch buffers");
             return NULL;
         }
@@ -263,13 +277,19 @@ static PyObject *stretch(PyObject *self, PyObject *args) {
     }
     if (!q || !f) { Py_XDECREF(q); Py_XDECREF(f); return NULL; }
     double *factors = PyArray_DATA(f);
-    for (npy_intp i = 0; i < nt*ns; i++) {
-        double x = (a - 1.) * bg->next_double(bg->state) + 1.;
-        factors[i] = x*x/a;
+    npy_intp count = rows ? PyArray_SIZE(rows) : nt;
+    const npy_intp *idx = rows ? PyArray_DATA(rows) : NULL;
+    for (npy_intp i = 0; i < count; i++) {
+        npy_intp t = idx ? idx[i] : i;
+        for (npy_intp j = 0; j < ns; j++) {
+            double x = (a - 1.) * bg->next_double(bg->state) + 1.;
+            factors[t*ns+j] = x*x/a;
+        }
     }
     uint32_t max = (uint32_t)(PyArray_DIM(comp, 1)-1);
     uint32_t mask = make_u32_mask(max);
-    for (npy_intp t = 0; t < nt; t++) {
+    for (npy_intp i = 0; i < count; i++) {
+        npy_intp t = idx ? idx[i] : i;
         for (npy_intp j = 0; j < ns; j++) {
             npy_intp w = *(npy_intp *)PyArray_GETPTR2(active, t, j);
             uint32_t r = max ? legacy_interval_u32_masked(bg->next_uint32, bg->state, max, mask) : 0;
@@ -287,6 +307,135 @@ static PyObject *stretch(PyObject *self, PyObject *args) {
 
 static int matrix_ok(PyArrayObject *a, npy_intp rows, npy_intp cols, int type, int writable) {
     return array_ok(a, 2, type, writable) && PyArray_DIM(a, 0) == rows && PyArray_DIM(a, 1) == cols;
+}
+
+/* Decode emcee's lower-triangle pairs followed by their reversals without
+ * building a quadratic table. NumPy draws the normals so RandomState keeps
+ * its cached Gaussian for the next split (and for checkpoint/resume). */
+static PyObject *differential_evolution(PyObject *self, PyObject *args) {
+    PyArrayObject *coords, *active, *comp, *rows, *pairs, *normal, *q, *f;
+    double g0, sigma;
+    if (!PyArg_ParseTuple(args, "O!O!O!O!O!O!ddO!O!", &PyArray_Type, &coords,
+            &PyArray_Type, &active, &PyArray_Type, &comp, &PyArray_Type, &rows,
+            &PyArray_Type, &pairs, &PyArray_Type, &normal, &g0, &sigma,
+            &PyArray_Type, &q, &PyArray_Type, &f)) return NULL;
+    if (!array_ok(coords, 3, NPY_DOUBLE, 0)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid DE coordinates");
+        return NULL;
+    }
+    npy_intp nt = PyArray_DIM(coords,0), nw = PyArray_DIM(coords,1), nd = PyArray_DIM(coords,2);
+    if (!split_ok(active, nt, nw) || !split_ok(comp, nt, nw) || !rows_ok(rows, nt)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid DE split");
+        return NULL;
+    }
+    npy_intp nr = PyArray_SIZE(rows), ns = PyArray_DIM(active,1), nc = PyArray_DIM(comp,1);
+    if (nc < 2 || nc > NPY_MAX_INTP/(nc-1) || !matrix_ok(pairs, nr, ns, NPY_INTP, 0) ||
+        !matrix_ok(normal, nr, ns, NPY_DOUBLE, 0) || !proposal_buffers_ok(q, f, nt, ns, nd)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid DE buffers or complement size");
+        return NULL;
+    }
+    npy_intp half = nc*(nc-1)/2;
+    for (npy_intp i = 0; i < nr; i++) {
+        npy_intp t = *(npy_intp *)PyArray_GETPTR1(rows, i);
+        for (npy_intp j = 0; j < ns; j++) {
+            npy_intp k = *(npy_intp *)PyArray_GETPTR2(pairs, i, j);
+            if (k < 0 || k >= 2*half) {
+                PyErr_SetString(PyExc_ValueError, "Invalid DE pair index");
+                return NULL;
+            }
+            int reverse = k >= half;
+            if (reverse) k -= half;
+            npy_intp hi = (npy_intp)(0.5 + sqrt(2.*k + 0.25));
+            if (hi >= nc || hi*(hi-1)/2 > k) hi--;
+            npy_intp lo = k - hi*(hi-1)/2;
+            npy_intp a = *(npy_intp *)PyArray_GETPTR2(comp, t, reverse ? lo : hi);
+            npy_intp b = *(npy_intp *)PyArray_GETPTR2(comp, t, reverse ? hi : lo);
+            npy_intp w = *(npy_intp *)PyArray_GETPTR2(active, t, j);
+            const double *left = PyArray_GETPTR2(coords, t, a);
+            const double *right = PyArray_GETPTR2(coords, t, b);
+            const double *sample = PyArray_GETPTR2(coords, t, w);
+            double *out = PyArray_GETPTR2(q, t, j);
+            double gamma = g0 * (1. + sigma * *(double *)PyArray_GETPTR2(normal, i, j));
+            for (npy_intp d = 0; d < nd; d++) out[d] = sample[d] + gamma*(right[d] - left[d]);
+            *(double *)PyArray_GETPTR2(f, t, j) = 0.;
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+/* ter Braak & Vrugt (2008), section 2.3. Project a-b onto x-z.
+ * Scale the direction before squaring to avoid overflow/underflow.
+ * The radial Jacobian is |1 + step/scale|^(nd-1). */
+static PyObject *de_snooker(PyObject *self, PyObject *args) {
+    PyArrayObject *coords, *active, *comp, *rows, *z, *a, *b, *q, *f;
+    double gamma;
+    if (!PyArg_ParseTuple(args, "O!O!O!O!O!O!O!dO!O!", &PyArray_Type, &coords,
+            &PyArray_Type, &active, &PyArray_Type, &comp, &PyArray_Type, &rows,
+            &PyArray_Type, &z, &PyArray_Type, &a, &PyArray_Type, &b, &gamma,
+            &PyArray_Type, &q, &PyArray_Type, &f)) return NULL;
+    if (!array_ok(coords, 3, NPY_DOUBLE, 0) || !isfinite(gamma) || gamma <= 0.) {
+        PyErr_SetString(PyExc_ValueError, "Invalid snooker coordinates or scale");
+        return NULL;
+    }
+    npy_intp nt = PyArray_DIM(coords,0), nw = PyArray_DIM(coords,1), nd = PyArray_DIM(coords,2);
+    if (!nd || !split_ok(active, nt, nw) || !split_ok(comp, nt, nw) || !rows_ok(rows, nt)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid snooker split");
+        return NULL;
+    }
+    npy_intp nr = PyArray_SIZE(rows), ns = PyArray_DIM(active,1), nc = PyArray_DIM(comp,1);
+    if (nc < 3 || !matrix_ok(z, nr, ns, NPY_INTP, 0) || !matrix_ok(a, nr, ns, NPY_INTP, 0) ||
+        !matrix_ok(b, nr, ns, NPY_INTP, 0) || !proposal_buffers_ok(q, f, nt, ns, nd)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid snooker buffers or complement size");
+        return NULL;
+    }
+    for (npy_intp i = 0; i < nr; i++) {
+        npy_intp t = *(npy_intp *)PyArray_GETPTR1(rows, i);
+        for (npy_intp j = 0; j < ns; j++) {
+            npy_intp iz = *(npy_intp *)PyArray_GETPTR2(z, i, j);
+            npy_intp ia = *(npy_intp *)PyArray_GETPTR2(a, i, j);
+            npy_intp ib = *(npy_intp *)PyArray_GETPTR2(b, i, j);
+            if (iz < 0 || iz >= nc || ia < 0 || ia >= nc || ib < 0 || ib >= nc ||
+                iz == ia || iz == ib || ia == ib) {
+                PyErr_SetString(PyExc_ValueError, "Invalid snooker partner indices");
+                return NULL;
+            }
+            const double *x = PyArray_GETPTR2(coords, t, *(npy_intp *)PyArray_GETPTR2(active,t,j));
+            const double *anchor = PyArray_GETPTR2(coords, t, *(npy_intp *)PyArray_GETPTR2(comp,t,iz));
+            const double *left = PyArray_GETPTR2(coords, t, *(npy_intp *)PyArray_GETPTR2(comp,t,ia));
+            const double *right = PyArray_GETPTR2(coords, t, *(npy_intp *)PyArray_GETPTR2(comp,t,ib));
+            double *out = PyArray_GETPTR2(q, t, j);
+            double scale = 0., dot = 0., norm2 = 0.;
+            for (npy_intp d = 0; d < nd; d++) {
+                out[d] = x[d] - anchor[d];
+                if (fabs(out[d]) > scale) scale = fabs(out[d]);
+            }
+            int valid = scale > 0. && isfinite(scale);
+            double factor = -INFINITY;
+            if (valid) {
+                for (npy_intp d = 0; d < nd; d++) {
+                    out[d] /= scale;
+                    norm2 += out[d]*out[d];
+                    dot += out[d]*(left[d] - right[d]);
+                }
+                double step = gamma * (dot / norm2);
+                double radius = fabs(scale + step);
+                valid = radius > 0. && isfinite(radius);
+                if (valid) {
+                    factor = (nd-1.) * (log(radius) - log(scale));
+                    for (npy_intp d = 0; d < nd; d++) {
+                        out[d] = x[d] + step*out[d];
+                        if (!isfinite(out[d])) valid = 0;
+                    }
+                }
+            }
+            if (!valid) {
+                memcpy(out, x, nd*sizeof(double));
+                factor = -INFINITY;
+            }
+            *(double *)PyArray_GETPTR2(f, t, j) = factor;
+        }
+    }
+    Py_RETURN_NONE;
 }
 
 /* Keep the exponential in NumPy: a libm exp may round differently from
@@ -1235,7 +1384,9 @@ static PyMethodDef CKernelsMethods[] = {
     {"save_batch", save_batch, METH_VARARGS, "Append packed samples to in-memory histories."},
     {"split_indices", split_indices, METH_VARARGS, "Shuffle walker indices within each temperature."},
     {"stretch", stretch, METH_VARARGS, "Draw stretch proposals within each ensemble."},
-    {"accept_split", accept_split, METH_VARARGS, "Accept or reject stretch proposals."},
+    {"differential_evolution", differential_evolution, METH_VARARGS, "Fill DE proposals for selected ensembles."},
+    {"de_snooker", de_snooker, METH_VARARGS, "Fill projected DE snooker proposals and log corrections."},
+    {"accept_split", accept_split, METH_VARARGS, "Accept or reject red-blue proposals."},
     {"temperature_swaps", temperature_swaps, METH_VARARGS, "Swap adjacent ensembles."},
     {"mbar_eval", py_mbar_eval, METH_VARARGS,
      "Parallel C MBAR softmax, psum, symmetric cross, and optional sweep scores."},

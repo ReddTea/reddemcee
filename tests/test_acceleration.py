@@ -166,6 +166,80 @@ def test_spawned_pool_batches_both_splits_and_preserves_serial_order():
     assert_same(reference, pooled)
 
 
+def worker_likelihood(x, scale, *, shift):
+    if np.any(np.abs(x) >= 4):
+        raise AssertionError("prior-rejected points reached a worker")
+    if np.any(x[:, 0] == 3.75):
+        raise ValueError("invalid test point")
+    return scale * likelihood(x) + shift
+
+
+def worker_size(x):
+    # A scalar result should be expanded only over its own worker's slice.
+    return float(len(x))
+
+
+@pytest.mark.parametrize('options', [
+    dict(vectorise_workers=2),
+    dict(vectorise=True, vectorise_workers=2, pool=object()),
+    dict(vectorise=True, vectorise_workers=0),
+    dict(vectorise=True, vectorise_workers=1.5),
+    dict(vectorise=True, vectorise_workers=True),
+])
+def test_invalid_worker_configuration(options):
+    with pytest.raises(ValueError, match='vectorise_workers'):
+        sampler(**options)
+
+
+@pytest.mark.parametrize('batch,jit', [(False, False), (True, False), (True, True)])
+def test_shared_likelihood_matches_serial_across_resumes(batch, jit):
+    if jit:
+        pytest.importorskip('numba')
+    options = dict(vectorise=True, batch_temperatures=batch, jit=jit, adapt_mode='ETL')
+    serial = sampler(**options)
+    parallel = sampler(vectorise_workers=2, **options)
+    serial.run_mcmc(initial(), 9, 2, thin_by=2)
+    with parallel.vectorised_pool():
+        parallel.run_mcmc(initial(), 5, 2, thin_by=2)
+        parallel.run_mcmc(None, 4, 2, thin_by=2)
+    assert_same(serial, parallel)
+
+
+def test_shared_worker_order_rejections_args_failure_and_buffer_ownership():
+    s = PTSampler(13, 2, worker_likelihood, prior, betas=[1., .5, 0.],
+                  vectorise=True, vectorise_workers=2, loglargs=[2.],
+                  loglkwargs={'shift': .5})
+    points = np.random.RandomState(19).normal(size=(13, 2))
+    points[[2, 8]] = 9
+    betas = np.linspace(1., 0., len(points))
+    expected = s.compute_log_prob(points, betas)
+    with s.vectorised_pool():
+        actual = s.compute_log_prob(points, betas)
+        with pytest.raises(ValueError, match='invalid test point'):
+            s.compute_log_prob(np.full((7, 2), 3.75), 0.)
+        s.compute_log_prob(np.zeros((9, 2)), 1.)
+        for a, b in zip(actual[:2], expected[:2]):
+            np.testing.assert_array_equal(a, b)
+        lp, ll, _ = s.compute_log_prob(np.full((7, 2), 6.), 0.)
+        assert np.isneginf(lp).all() and np.isneginf(ll).all()
+    assert s.log_prob_fn._parallel is None
+
+
+def test_shared_pool_partitions_uneven_batches_and_closes_on_early_exit():
+    s = PTSampler(13, 2, worker_size, prior, betas=[1., .5, 0.],
+                  vectorise=True, vectorise_workers=2, seed=10)
+    before = {child.pid for child in mp.active_children()}
+    gen = s.sample(initial()[:3], nsweeps=4)
+    try:
+        next(gen)
+        _, values, _ = s.compute_log_prob(np.zeros((9, 2)), 1.)
+        np.testing.assert_array_equal(values, [4.]*4 + [5.]*5)
+        assert {c.pid for c in mp.active_children()} - before
+    finally:
+        gen.close()
+    assert not ({c.pid for c in mp.active_children()} - before)
+
+
 @pytest.fixture
 def native(monkeypatch):
     ck = pytest.importorskip('reddemcee._ckernels')
@@ -177,11 +251,116 @@ def native(monkeypatch):
             return fn(*args)
         return call
 
-    for name in ('split_indices', 'stretch', 'accept_split', 'temperature_swaps',
+    for name in ('split_indices', 'stretch', 'differential_evolution', 'de_snooker',
+                 'accept_split', 'temperature_swaps',
                  'gather_valid', 'rate_adjustment', 'reweight', 'save_batch',
                  'mbar_eval', 'bar_pairs'):
         monkeypatch.setattr(ck, name, counted(name, getattr(ck, name)))
     return calls
+
+
+def de_schedule():
+    return [(moves.StretchMove(a=1.6), .4),
+            (moves.DifferentialEvolutionMove(gamma0=.81, sigma=.02), .6)]
+
+
+def snooker_schedule():
+    return [(moves.StretchMove(a=1.6), .3), (moves.DifferentialEvolutionMove(), .4),
+            (moves.DESnookerMove(gammas=1.5), .3)]
+
+
+@pytest.mark.parametrize('batch,mixed', [(False, False), (False, True), (True, False), (True, True)])
+def test_native_snooker_matches_numpy(native, monkeypatch, batch, mixed):
+    options = dict(moves=snooker_schedule() if mixed else moves.DESnookerMove(),
+                   vectorise=batch, batch_temperatures=batch, adapt_mode='SAR')
+    actual = sampler(**options)
+    actual.run_mcmc(initial(), 12, 2)
+    assert native['de_snooker'] > 0
+    if mixed:
+        assert native['stretch'] and native['differential_evolution']
+    if batch:
+        assert native['accept_split'] == 48
+        assert native['save_batch'] == 24
+    monkeypatch.setattr(moves, '_ck', None)
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 12, 2)
+    assert_same(actual, expected)
+
+
+@pytest.mark.parametrize('jit', [False, True])
+def test_snooker_workers_and_checkpoint_match_serial(jit, tmp_path):
+    if jit:
+        pytest.importorskip('numba')
+    pytest.importorskip('h5py')
+    from reddemcee.hdf import PTHDFBackend
+    path = tmp_path / 'snooker.h5'
+    options = dict(moves=snooker_schedule(), vectorise=True, batch_temperatures=True)
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 9, 2)
+    first = sampler(jit=jit, backend=PTHDFBackend(path), vectorise_workers=2, **options)
+    first.run_mcmc(initial(), 5, 2)
+    resumed = sampler(seed=None, jit=jit, backend=PTHDFBackend(path), **options)
+    resumed.run_mcmc(None, 4, 2)
+    assert_same(expected, resumed)
+
+
+@pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.parametrize('mixed', [False, True])
+def test_de_native_matches_emcee_or_batched_numpy(native, monkeypatch, batch, mixed):
+    schedule = de_schedule() if mixed else moves.DifferentialEvolutionMove()
+    options = dict(moves=schedule, vectorise=True, batch_temperatures=batch)
+    actual = sampler(**options)
+    actual.run_mcmc(initial(), 9, 2)
+    assert native['differential_evolution'] > 0
+    assert bool(native['stretch']) == mixed
+    if batch:
+        assert native['accept_split'] == 36
+        assert native['save_batch'] == 18
+    monkeypatch.setattr(moves, '_ck', None)
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 9, 2)
+    assert_same(actual, expected)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_de_numba_matches_numpy_with_workers_and_resume(monkeypatch, mixed):
+    pytest.importorskip('numba')
+    from reddemcee._compiled import get_batch_kernels
+    monkeypatch.setattr(moves, '_ck', None)
+    schedule = de_schedule() if mixed else moves.DifferentialEvolutionMove()
+    options = dict(moves=schedule, vectorise=True, batch_temperatures=True, adapt_mode='SAR')
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 9, 2)
+    actual = sampler(jit=True, vectorise_workers=2, **options)
+    with actual.vectorised_pool():
+        actual.run_mcmc(initial(), 5, 2)
+        actual.run_mcmc(None, 4, 2)
+    assert get_batch_kernels()[4].nopython_signatures
+    assert_same(actual, expected)
+
+
+@pytest.mark.parametrize('disk', [False, True])
+def test_de_checkpoint_preserves_cached_gaussian(tmp_path, disk):
+    if disk:
+        pytest.importorskip('h5py')
+        from reddemcee.hdf import PTHDFBackend
+        path = tmp_path / 'de.h5'
+        backend = PTHDFBackend(path)
+    else:
+        backend = PTBackend()
+    options = dict(vectorise=True, batch_temperatures=True, moves=de_schedule())
+    expected = sampler(**options)
+    expected.run_mcmc(initial(), 11)
+    first = sampler(backend=backend, **options)
+    for n, state in enumerate(first.sample(initial(), 10), 1):
+        if state.random_state[3]:
+            break
+    assert state.random_state[3] == 1
+    if disk:
+        backend = PTHDFBackend(path)
+    resumed = sampler(seed=None, backend=backend, **options)
+    resumed.run_mcmc(None, 11-n)
+    assert_same(expected, resumed)
 
 
 @pytest.mark.parametrize('vectorise,batch', [(False, False), (True, False), (True, True)])

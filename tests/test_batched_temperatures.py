@@ -1,11 +1,11 @@
-"""Batched stretch kernels: tempering, storage and analytic posterior checks."""
+"""Batched red-blue kernels: tempering, storage and analytic posterior checks."""
 
 import numpy as np
 import pytest
 
 from reddemcee import PTSampler
 from reddemcee.backend import PTBackend
-from reddemcee.moves import DifferentialEvolutionMove, PTMove, StretchMove
+from reddemcee.moves import DESnookerMove, DifferentialEvolutionMove, PTMove, StretchMove
 from reddemcee.state import PTState, State
 
 
@@ -75,13 +75,27 @@ def test_mixed_betas_reject_invalid_likelihood_even_at_beta_zero(invalid):
 @pytest.mark.parametrize('options', [
     dict(vectorise=False, batch_temperatures=True),
     dict(vectorise=True, jit=True),
-    dict(vectorise=True, batch_temperatures=True, moves=DifferentialEvolutionMove()),
+    dict(vectorise=True, batch_temperatures=True, moves=DifferentialEvolutionMove(nsplits=3)),
+    dict(vectorise=True, batch_temperatures=True, moves=DESnookerMove(nsplits=4)),
     dict(vectorise=True, batch_temperatures=True, moves=StretchMove(nsplits=3)),
-    dict(vectorise=True, batch_temperatures=True, moves=[StretchMove(), StretchMove()]),
+    dict(vectorise=True, batch_temperatures=True, moves=[StretchMove(), object()]),
 ])
 def test_unsupported_configurations_fail_explicitly(options):
     with pytest.raises(ValueError):
         PTSampler(8, 2, log_like, log_prior, betas=[1., 0.], **options)
+
+
+@pytest.mark.parametrize('weights', [(0., 0.), (-1., -2.), (np.nan, .5), (1., np.inf)])
+def test_invalid_mixture_weights_are_rejected(weights):
+    with pytest.raises(ValueError, match='weights'):
+        make_sampler(moves=zip([StretchMove(), DifferentialEvolutionMove()], weights))
+
+
+def test_move_generator_keeps_first_entry():
+    moves = [StretchMove(), DifferentialEvolutionMove()]
+    sampler = make_sampler(moves=zip(moves, [2., 3.]))
+    assert list(sampler._moves) == moves
+    np.testing.assert_array_equal(sampler._weights, [.4, .6])
 
 
 def test_batched_tuning_fails_before_history_allocation():
@@ -89,6 +103,41 @@ def test_batched_tuning_fails_before_history_allocation():
     with pytest.raises(ValueError, match='tune=True'):
         sampler.run_mcmc(np.zeros((4, 11, 2)), 2, tune=True)
     assert sampler.backend[0].chain.shape[0] == 0
+
+
+def test_de_requires_two_complementary_walkers_even_when_live_dangerously():
+    sampler = PTSampler(3, 1, log_like, log_prior, betas=[1., 0.],
+                        vectorise=True, batch_temperatures=True,
+                        moves=DifferentialEvolutionMove(live_dangerously=True))
+    with pytest.raises(RuntimeError, match='2 complementary walkers'):
+        sampler.run_mcmc(np.zeros((2, 3, 1)), 1)
+
+
+def test_mixture_selects_once_per_temperature_for_both_splits(compiled):
+    from types import SimpleNamespace
+    from reddemcee._compiled import get_batch_kernels
+    from reddemcee.moves import _TemperedMoves
+
+    # Identity stretch vs a nonzero DE step. With flat probabilities both
+    # moves accept every proposal; the unchanged rows identify the schedule.
+    coords = np.arange(12*7, dtype=float).reshape(12, 7, 1)
+    state = PTState([State(x.copy(), beta=1., log_prob=np.zeros(7),
+                           log_like=np.zeros(7)) for x in coords])
+    moves = [StretchMove(a=1.), DifferentialEvolutionMove(gamma0=.3, sigma=0.,
+                                                           randomize_split=False)]
+    weights = [.4, .6]
+    rng = np.random.RandomState(12)
+    choices = rng.choice(2, size=12, p=weights)
+    assert set(choices) == {0, 1}
+    model = SimpleNamespace(random=np.random.RandomState(12),
+                            compute_log_prob_fn=lambda q, b: (np.zeros(len(q)), np.zeros(len(q)), None))
+    batch = _TemperedMoves(moves, weights, state.shape)
+    _, accepted = batch.propose(model, state, get_batch_kernels() if compiled else None)
+    assert accepted.all()
+    changed = state._pack()[0] != coords
+    np.testing.assert_array_equal(changed, np.broadcast_to(choices[:, None, None], changed.shape))
+    # Temperature offsets must cancel; partners never come from another row.
+    assert np.max(np.abs(state._pack()[0] - coords)) < 3.
 
 
 def test_numba_is_optional_and_missing_dependency_has_actionable_error(monkeypatch):
@@ -113,7 +162,10 @@ def test_legacy_sampler_pickle_defaults_to_original_sampling_path():
     assert restored.get_chain().shape == (3, 2, 8, 2)
 
 
-def test_batched_likelihood_call_count_is_independent_of_temperature_count(compiled):
+@pytest.mark.parametrize('moves', [None, DifferentialEvolutionMove(), DESnookerMove(),
+                                   [StretchMove(), DifferentialEvolutionMove(), DESnookerMove()],
+                                   [(StretchMove(a=1.6), .4), (DifferentialEvolutionMove(), .6)]])
+def test_batched_likelihood_call_count_is_independent_of_temperature_count(compiled, moves):
     sizes = []
 
     def likelihood(x):
@@ -122,7 +174,7 @@ def test_batched_likelihood_call_count_is_independent_of_temperature_count(compi
 
     np.random.seed(7)
     sampler = PTSampler(7, 2, likelihood, lambda x: 0., betas=[1., .5, 0.],
-                        vectorise=True, batch_temperatures=True, jit=compiled)
+                        vectorise=True, batch_temperatures=True, jit=compiled, moves=moves)
     sampler.run_mcmc(np.random.randn(3, 7, 2), 2, 2, thin_by=2)
     assert sizes[:3] == [7, 7, 7]
     assert sizes[3:] == [12, 9]*8
@@ -423,12 +475,15 @@ def test_compiled_swaps_match_numpy_transitions_and_random_draws(dtype, smd):
 
 
 @pytest.mark.statistical
-def test_batched_sampler_recovers_analytic_gaussian_posterior_and_evidence(compiled):
+@pytest.mark.parametrize('moves', [None, DifferentialEvolutionMove(), DESnookerMove(),
+                                   [StretchMove(), DifferentialEvolutionMove(), DESnookerMove()],
+                                   [(StretchMove(a=1.6), .4), (DifferentialEvolutionMove(), .6)]])
+def test_batched_sampler_recovers_analytic_gaussian_posterior_and_evidence(compiled, moves):
     np.random.seed(203)
     betas = np.array([1., .5, .1, 0.])
     sampler = PTSampler(32, 2, log_like, log_prior, betas=betas,
                         vectorise=True, batch_temperatures=True, jit=compiled,
-                        adapt_mode='NONE')
+                        adapt_mode='NONE', moves=moves)
     state = sampler.run_mcmc(np.random.normal(0, 2, (4, 32, 2)), 200)
     sampler.reset()
     sampler.run_mcmc(state, 1000)

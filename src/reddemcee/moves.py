@@ -226,6 +226,11 @@ class RedBlueMove(Move):
             "The proposal must be implemented by " "subclasses"
         )
 
+    def propose_tempered(self, model, state, kernels=None, workspace=None):
+        _TemperedMoves.validate([self])
+        batch = _TemperedMoves([self], [1.], state.shape)
+        return batch.propose(model, state, kernels, workspace)
+
     def propose(self, model, state):
         """Generate a proposal for a move and compute the acceptance based on the proposed position.
 
@@ -268,7 +273,9 @@ class RedBlueMove(Move):
         # Custom update hooks retain the full proposed State and masks.
         direct_update = getattr(self.update, '__func__', None) is Move.update
         bitgen = _bitgen(model.random)
-        native = (bitgen is not None and type(self) is StretchMove and direct_update
+        native = (bitgen is not None and direct_update
+                  and (type(self) is StretchMove or
+                       (type(self) in _DE_MOVES and hasattr(_ck, self._native_kernel)))
                   and 'get_proposal' not in self.__dict__ and state.blobs is None
                   and _native_arrays(state.coords, state.log_prob, state.log_like))
 
@@ -284,7 +291,14 @@ class RedBlueMove(Move):
                 subset_indices = selected.nonzero()[0]
                 complement = (~selected).nonzero()[0]
 
-            if native:
+            if native and type(self) in _DE_MOVES:
+                proposals = np.empty((1, len(subset_indices), ndim))
+                weights = np.empty(proposals.shape[:2])
+                self._fill_de(state.coords[None], subset_indices[None], complement[None],
+                              np.zeros(1, dtype=np.intp), model.random, getattr(_ck, self._native_kernel),
+                              proposals, weights)
+                q, factors = proposals[0], weights[0]
+            elif native:
                 with bitgen.lock:
                     proposals, weights = _ck.stretch(
                         state.coords[None], subset_indices[None], complement[None],
@@ -402,21 +416,195 @@ class StretchMove(RedBlueMove):
                 like[t, walkers] = ll[t, j]
             yield accepted
 
-    def propose_tempered(self, model, state, kernels=None, workspace=None):
+
+class DifferentialEvolutionMove(RedBlueMove):
+    """Differential evolution with two distinct, same-temperature partners."""
+
+    min_complement = 2
+    _native_kernel = 'differential_evolution'
+    _jit_index = 4
+
+    def __init__(self, sigma=1.0e-5, gamma0=None, **kwargs):
+        super().__init__(**kwargs)
+        self._move = _DEMove(sigma=sigma, gamma0=gamma0)
+
+    def setup(self, coords):
+        self._move.setup(coords)
+
+    def get_proposal(self, sample, complement, random):
+        return self._move.get_proposal(sample, [complement], random)
+
+    def _fill_de(self, coords, active, complement, rows, random, kernel, q, factors):
+        nc = complement.shape[1]
+        shape = (len(rows), active.shape[1])
+        # Keep the RandomState Gaussian cache and emcee's pair draw order.
+        pairs = random.randint(nc * (nc - 1), size=shape, dtype=np.intp)
+        normal = random.randn(*shape)
+        g0, sigma = self._move.g0, self._move.sigma
+        if kernel is not None:
+            kernel(coords, active, complement, rows, pairs, normal, g0, sigma, q, factors)
+            return
+
+        half = nc * (nc - 1) // 2
+        k = pairs % half
+        hi = (.5 + np.sqrt(2.*k + .25)).astype(np.intp)
+        hi -= hi * (hi - 1) // 2 > k
+        lo = k - hi * (hi - 1) // 2
+        t = rows[:, None]
+        a = complement[t, np.where(pairs < half, hi, lo)]
+        b = complement[t, np.where(pairs < half, lo, hi)]
+        gamma = g0 * (1. + sigma * normal)
+        q[rows] = coords[t, active[rows]] + gamma[..., None] * (coords[t, b] - coords[t, a])
+        factors[rows] = 0.
+
+
+class DESnookerMove(RedBlueMove):
+    """Projected DE update of ter Braak & Vrugt (2008), section 2.3.
+
+    Draw an anchor and two other distinct partners from the complementary
+    walkers. Two splits allow batching alongside Stretch and ordinary DE.
+    """
+
+    min_complement = 3
+    _native_kernel = 'de_snooker'
+    _jit_index = 5
+
+    def __init__(self, gammas=1.7, **kwargs):
+        super().__init__(**kwargs)
+        self.gammas = float(gammas)
+        if not np.isfinite(self.gammas) or self.gammas <= 0.:
+            raise ValueError("gammas must be finite and positive")
+
+    @staticmethod
+    def _partners(random, nc, shape):
+        if nc < 3:
+            raise RuntimeError("This move requires at least 3 complementary walkers")
+        # Draw without replacement within each triplet, without a cubic table.
+        z = random.randint(nc, size=shape, dtype=np.intp)
+        a = random.randint(nc - 1, size=shape, dtype=np.intp)
+        b = random.randint(nc - 2, size=shape, dtype=np.intp)
+        a += a >= z
+        b += b >= np.minimum(z, a)
+        b += b >= np.maximum(z, a)
+        return z, a, b
+
+    def _project(self, x, z, a, b):
+        # Write x-z = scale*u. The proposal is x+step*u, so the ratio of
+        # distances to z is |scale+step|/scale, even when crossing z.
+        with np.errstate(over='ignore', invalid='ignore', divide='ignore', under='ignore'):
+            delta = np.subtract(x, z, dtype=float)
+            scale = np.max(np.abs(delta), axis=-1)
+            u = delta / scale[..., None]
+            # Match the dimension order of both compiled kernels.
+            norm2 = np.cumsum(u*u, axis=-1)[..., -1]
+            dot = np.cumsum(u * np.subtract(a, b, dtype=float), axis=-1)[..., -1]
+            step = self.gammas * (dot / norm2)
+            radius = np.abs(scale + step)
+            q = x + step[..., None]*u
+            factors = (x.shape[-1] - 1.) * (np.log(radius) - np.log(scale))
+        # A coincident anchor has no direction. Reject without sending
+        # non-finite coordinates to the user's probability functions.
+        valid = np.isfinite(factors) & np.isfinite(q).all(axis=-1)
+        q[~valid] = x[~valid]
+        factors[~valid] = -np.inf
+        return q, factors
+
+    def get_proposal(self, sample, complement, random):
+        z, a, b = self._partners(random, len(complement), len(sample))
+        return self._project(sample, complement[z], complement[a], complement[b])
+
+    def _fill_de(self, coords, active, complement, rows, random, kernel, q, factors):
+        shape = (len(rows), active.shape[1])
+        z, a, b = self._partners(random, complement.shape[1], shape)
+        if kernel is not None:
+            kernel(coords, active, complement, rows, z, a, b, self.gammas, q, factors)
+            return
+        t = rows[:, None]
+        q[rows], factors[rows] = self._project(
+            coords[t, active[rows]], coords[t, complement[t, z]],
+            coords[t, complement[t, a]], coords[t, complement[t, b]])
+
+
+_DE_MOVES = (DifferentialEvolutionMove, DESnookerMove)
+_BATCH_MOVES = (StretchMove,) + _DE_MOVES
+
+
+class _TemperedMoves:
+    """Choose one move per ensemble and share both red-blue evaluations."""
+
+    @staticmethod
+    def validate(moves):
+        if any(type(move) not in _BATCH_MOVES or
+               move.nsplits != 2 for move in moves):
+            raise ValueError("Batched temperatures require built-in two-split Stretch, DE or DE-snooker moves")
+
+    def __init__(self, moves, weights, shape):
+        nt, nw, ndim = shape
+        self.moves, self.weights = moves, weights
+        self.single = [(moves[0], np.arange(nt, dtype=np.intp))] if len(moves) == 1 else None
+        self.stretch = moves[0] if self.single and type(moves[0]) is StretchMove else None
+        self.shuffle = all(move.randomize_split for move in moves)
+        for move in moves:
+            if nw // 2 < move.min_complement:
+                raise RuntimeError("This move requires at least {} complementary walkers".format(
+                    move.min_complement))
+            if nw < 2*ndim and not move.live_dangerously:
+                raise RuntimeError("A batched move requires at least twice ndim walkers")
+
+    def _select(self, random, ntemps):
+        if self.single is not None:
+            return self.single
+        selected = random.choice(len(self.moves), size=ntemps, p=self.weights)
+        groups = []
+        for i, move in enumerate(self.moves):
+            rows = np.flatnonzero(selected == i)
+            if len(rows):
+                groups.append((move, rows))
+        return groups
+
+    def _proposals(self, groups, coords, active, complement, random, bitgen, kernels, q, factors):
+        for move, rows in groups:
+            if type(move) in _DE_MOVES:
+                kernel = kernels[move._jit_index] if kernels is not None else (
+                    getattr(_ck, move._native_kernel, None) if bitgen is not None else None)
+                move._fill_de(coords, active, complement, rows, random, kernel, q, factors)
+            elif bitgen is not None:
+                with bitgen.lock:
+                    _ck.stretch(coords, active, complement, move.a, bitgen.capsule, q, factors, rows)
+            else:
+                shape = (len(rows), active.shape[1])
+                uniform = random.rand(*shape)
+                partners = random.randint(complement.shape[1], size=shape)
+                if kernels is not None:
+                    kernels[0](coords, active, complement, rows, uniform, partners, move.a, q, factors)
+                else:
+                    zz = ((move.a - 1.) * uniform + 1)**2 / move.a
+                    factors[rows] = (coords.shape[2] - 1.) * np.log(zz)
+                    t = rows[:, None]
+                    sample = coords[t, active[rows]]
+                    chosen = coords[t, complement[t, partners]]
+                    q[rows] = chosen - (chosen - sample) * zz[..., None]
+
+    def propose(self, model, state, kernels=None, workspace=None):
         """Update independent temperature ensembles in two pooled batches.
 
         Partners are always chosen within the same temperature. The first
         half is committed before proposing the second, as in RedBlueMove.
         """
         ntemps, nwalkers, ndim = state.shape
-        if nwalkers < 2 or (nwalkers < 2*ndim and not self.live_dangerously):
-            raise RuntimeError("A batched stretch move requires at least twice ndim walkers")
         if any(part.blobs is not None for part in state):
             raise ValueError("Batched temperatures do not support blobs")
         coords, log_prob, log_like = state._pack()
         betas = state.betas
         bitgen = _bitgen(model.random) if kernels is None else None
         native = bitgen is not None and _native_arrays(coords, log_prob, log_like)
+        # A checkout can still have an older Stretch-only extension installed.
+        if native and self.stretch is None and not hasattr(_ck, 'differential_evolution'):
+            native = False
+        selected = self._select(model.random, ntemps)
+        for move, rows in selected:
+            if type(move) is DifferentialEvolutionMove:
+                move.setup(coords[rows[0]])
         reuse = native and workspace is not None and betas.dtype == np.float64
         if reuse and not workspace:
             workspace['indices'] = np.empty((ntemps, nwalkers), dtype=np.intp)
@@ -425,7 +613,7 @@ class StretchMove(RedBlueMove):
             for n in {nwalkers//2, (nwalkers+1)//2}:
                 workspace[n] = (np.empty((ntemps, n, ndim)), np.empty((ntemps, n)),
                                 np.empty((ntemps*n, ndim)), np.empty((ntemps, n)))
-        if native and self.randomize_split:
+        if native and self.shuffle:
             with bitgen.lock:
                 if reuse:
                     indices = _ck.split_indices(ntemps, nwalkers, bitgen.capsule, workspace['indices'])
@@ -434,9 +622,16 @@ class StretchMove(RedBlueMove):
         else:
             indices = np.empty((ntemps, nwalkers), dtype=np.intp)
             indices[:] = np.arange(nwalkers)
-            if self.randomize_split:
+            if self.shuffle:
+                # Match the native split kernel's temperature order, not the
+                # grouping by move used later for proposal generation.
                 for row in indices:
                     model.random.shuffle(row)
+            else:
+                for move, rows in selected:
+                    if move.randomize_split:
+                        for t in rows:
+                            model.random.shuffle(indices[t])
         midpoint = (nwalkers + 1) // 2
         groups = (indices[:, :midpoint], indices[:, midpoint:])
         if kernels is None and not reuse:
@@ -449,28 +644,22 @@ class StretchMove(RedBlueMove):
             active, complement = groups[split], groups[1-split]
             if reuse:
                 q, factors, supported, like = workspace[active.shape[1]]
+            else:
+                q = np.empty((*active.shape, ndim))
+                factors = np.empty(active.shape)
+            if native and self.stretch is not None:
                 with bitgen.lock:
-                    _ck.stretch(coords, active, complement, self.a, bitgen.capsule, q, factors)
+                    _ck.stretch(coords, active, complement, self.stretch.a, bitgen.capsule, q, factors)
+            else:
+                self._proposals(selected, coords, active, complement, model.random,
+                                bitgen if native else None, kernels, q, factors)
+            if reuse:
                 prior, compact = model.log_prob_fn._split_values(q.reshape(-1, ndim), supported, _ck)
                 with bitgen.lock:
                     _ck.accept_split(coords, log_prob, log_like, accepted, active,
                                      q, factors, prior.reshape(active.shape), like,
                                      bitgen.capsule, betas, compact)
                 continue
-            if not native:
-                uniform = model.random.rand(*active.shape)
-                partners = model.random.randint(complement.shape[1], size=active.shape)
-            if native:
-                with bitgen.lock:
-                    q, factors = _ck.stretch(coords, active, complement, self.a, bitgen.capsule)
-            elif kernels is not None:
-                q, factors = kernels[0](coords, active, complement, uniform, partners, self.a)
-            else:
-                zz = ((self.a - 1.) * uniform + 1)**2 / self.a
-                factors = (ndim - 1.) * np.log(zz)
-                sample = coords[temperatures, active]
-                chosen = coords[temperatures, complement[temperatures, partners]]
-                q = chosen - (chosen - sample) * zz[..., None]
             if active.shape[1] != midpoint:
                 flat_betas = betas.repeat(active.shape[1])
             new_prob, new_like, _ = model.compute_log_prob_fn(q.reshape(-1, ndim), flat_betas)
@@ -496,19 +685,3 @@ class StretchMove(RedBlueMove):
                            q, factors, new_prob, new_like, log_uniform)
 
         return state, accepted
-
-
-class DifferentialEvolutionMove(RedBlueMove):
-    """Use emcee's differential evolution proposal in a tempered ensemble."""
-
-    min_complement = 2
-
-    def __init__(self, sigma=1.0e-5, gamma0=None, **kwargs):
-        super().__init__(**kwargs)
-        self._move = _DEMove(sigma=sigma, gamma0=gamma0)
-
-    def setup(self, coords):
-        self._move.setup(coords)
-
-    def get_proposal(self, sample, complement, random):
-        return self._move.get_proposal(sample, [complement], random)
